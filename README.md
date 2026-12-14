@@ -40,6 +40,7 @@ an existing dirty clone is kept as is (its changes go straight to review).
 | `a` | any | add issues / problems |
 | `c` | fixing, review, failed | headless Claude fix (`claude -p`, runs in parallel; output in the Log tab) |
 | `C` | fixing, review, failed | interactive Claude in the problem dir (suspends the TUI) |
+| `i` | claude (running or queued) | interrupt headless Claude (asks first). What it changed so far goes to review; `f` resumes its session |
 | `e` | fixing, review, failed | open `$EDITOR` on `problem_statement/problem*.tex` |
 | `r` | fixing, failed | done editing elsewhere → review |
 | `f` | fixing, review, failed | feedback to Claude (resumes its session) |

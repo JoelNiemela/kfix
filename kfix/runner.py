@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shlex
+import signal
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -27,7 +28,10 @@ async def run(
     on_line: Callable[[str], None] | None = None,
     env: dict | None = None,
     stdin_devnull: bool = True,
+    on_start: Callable[[asyncio.subprocess.Process], None] | None = None,
 ) -> ProcResult:
+    """on_start gets the process, which runs in its own process group (so it and its children can be
+    stopped together with `terminate_group`)."""
     full_env = dict(os.environ)
     full_env.setdefault('COLUMNS', '200')
     if env:
@@ -45,7 +49,10 @@ async def run(
             stdin=asyncio.subprocess.DEVNULL if stdin_devnull else None,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
             limit=16 * 1024 * 1024,
+            start_new_session=on_start is not None,
         )
+        if on_start:
+            on_start(proc)
         assert proc.stdout is not None
         while True:
             raw = await proc.stdout.readline()
@@ -71,6 +78,22 @@ async def run(
         if logf:
             logf.close()
     return ProcResult(rc, '\n'.join(lines))
+
+
+async def terminate_group(proc: asyncio.subprocess.Process, grace: float = 5.0) -> None:
+    """SIGTERM the process group started by `run(on_start=...)`, SIGKILL it after `grace` seconds."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        if proc.returncode is not None:
+            return
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), grace)
+            return
+        except asyncio.TimeoutError:
+            pass
 
 
 async def git(args: list[str], cwd: Path, log_file: Path | None = None, on_line=None) -> ProcResult:

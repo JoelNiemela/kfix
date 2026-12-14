@@ -140,6 +140,7 @@ class KfixApp(App):
         Binding('a', 'add', 'Add'),
         Binding('c', 'claude', 'Claude'),
         Binding('C,shift+c', 'claude_interactive', 'Claude (interactive)'),
+        Binding('i', 'interrupt', 'Interrupt Claude'),
         Binding('e', 'edit', 'Edit'),
         Binding('r', 'ready', 'Ready→review'),
         Binding('y', 'approve', 'Approve'),
@@ -455,6 +456,7 @@ class KfixApp(App):
         rules = {
             'claude': fixable and not busy,
             'claude_interactive': fixable and not busy,
+            'interrupt': self.pipeline.claude_running(job),
             'edit': fixable and not busy,
             'ready': job.stage in (jobs.FIXING, jobs.FAILED) and fixable and not busy,
             'approve': job.stage == jobs.REVIEW and not busy,
@@ -655,6 +657,18 @@ class KfixApp(App):
 
         self.push_screen(ConfirmModal(f'Discard ALL local changes in {self.pipeline.dir(job)}'
                                       f' (git reset --hard {(job.base_sha or "HEAD")[:10]} + git clean -fd)?'), done)
+
+    def action_interrupt(self) -> None:
+        job = self._need_job()
+        if not job or not self.pipeline.claude_running(job):
+            return
+
+        def done(yes: bool | None) -> None:
+            if yes:
+                self.run_worker(self.pipeline.interrupt_claude(job), exclusive=False)
+
+        self.push_screen(ConfirmModal(f'Interrupt Claude on {job.problem}? What it has changed so far is kept for '
+                                      'review, and f resumes its session.'), done)
 
     def action_retry(self) -> None:
         if job := self._need_job():

@@ -38,6 +38,8 @@ class Pipeline:
         self.claude_sem = asyncio.Semaphore(cfg.claude_concurrency)
         self.test_sem = asyncio.Semaphore(cfg.test_concurrency)
         self._git_locks: dict[str, asyncio.Lock] = {}
+        self._claude_procs: dict[str, asyncio.subprocess.Process] = {}
+        self._interrupted: set[str] = set()
 
     def git_lock(self, job: Job) -> asyncio.Lock:
         """Serializes index-writing git commands per problem (diff refresh vs. commit/discard/pull)."""
@@ -200,9 +202,12 @@ class Pipeline:
         """Headless Claude: the first fix, feedback on it (resumed), or with test_errors = (errors for
         Claude, the TESTING failure message) its one attempt at the errors of a failed test run."""
         log = self._log(job)
+        self._interrupted.discard(job.problem)
         self._set(job, jobs.CLAUDE, 'queued' if not test_errors else 'queued (fixing test errors)')
         known_lessons = lessons.read(self.cfg.lessons_file)
         async with self.claude_sem:
+            if job.problem in self._interrupted:  # interrupted while queued: never started
+                return await self._after_interrupt(job, test_errors, None)
             self._status(job, 'running' if not test_errors else 'fixing test errors')
             render = self.cfg.render_dir / job.problem / 'claude'
             render.mkdir(parents=True, exist_ok=True)
@@ -233,9 +238,15 @@ class Pipeline:
                     for t in text.splitlines():
                         log(t)
 
-            res = await runner.run(cmd, cwd=self.dir(job), log_file=raw_lf, on_line=on_line)
+            try:
+                res = await runner.run(cmd, cwd=self.dir(job), log_file=raw_lf, on_line=on_line,
+                                       on_start=lambda proc: self._claude_procs.__setitem__(job.problem, proc))
+            finally:
+                self._claude_procs.pop(job.problem, None)
         if facts.get('session_id'):
             job.claude_session = facts['session_id']
+        if job.problem in self._interrupted:
+            return await self._after_interrupt(job, test_errors, facts.get('result'))
         result = facts.get('result')
         added = lessons.append(self.cfg.lessons_file, lessons.from_claude(result), job.problem)
         for lesson in added:
@@ -257,6 +268,35 @@ class Pipeline:
             await self.ready(job)
         else:
             await self._fail(job, jobs.CLAUDE, 'Claude made no changes:\n\n' + (facts.get('result') or ''))
+
+    def claude_running(self, job: Job) -> bool:
+        return job.stage == jobs.CLAUDE and job.problem not in self._interrupted
+
+    async def interrupt_claude(self, job: Job) -> None:
+        """Stop the job's headless Claude (or keep it from starting, if it is queued)."""
+        if job.stage != jobs.CLAUDE:
+            return
+        self._interrupted.add(job.problem)
+        self._status(job, 'interrupting…')
+        self._log(job)('interrupting Claude (at your request)')
+        if proc := self._claude_procs.get(job.problem):
+            await runner.terminate_group(proc)
+
+    async def _after_interrupt(self, job: Job, test_errors: tuple[str, str] | None, result: str | None) -> None:
+        """Interrupted by the user: keep whatever Claude changed (to review) and its session (for `f`)."""
+        self._interrupted.discard(job.problem)
+        log = self._log(job)
+        if await self.dirty(job):
+            log('Claude was interrupted; review what it changed so far (x discards it, f resumes Claude)')
+            await self.ready(job)
+            self._status(job, 'Claude interrupted')
+        elif test_errors:
+            await self._fail(job, jobs.TESTING, f'{test_errors[1]}\n\nClaude\'s attempt to fix the test errors was '
+                                               'interrupted before it changed anything.')
+        else:
+            log('Claude was interrupted before it changed anything')
+            if not await self.ready(job):  # e.g. our earlier commit is still up for review
+                self._set(job, jobs.FIXING, 'Claude interrupted')
 
     async def ready(self, job: Job) -> bool:
         """fixing → review, if there is something to review."""
