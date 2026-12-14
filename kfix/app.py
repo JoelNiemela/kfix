@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shlex
+import shutil
 import time
 from collections import deque
 from functools import partial
@@ -30,6 +31,7 @@ from textual.widgets import (
 
 from . import chardiff, claude, commitmsg, jobs
 from .config import Config
+from . import github
 from .github import parse_add_input
 from .jobs import Job
 from .pipeline import DiffInfo, Pipeline
@@ -206,7 +208,23 @@ class KfixApp(App):
             self.select(next(iter(self.jobs)))
         self.set_interval(1.0, self._on_tick)
         self.set_interval(2.0, self._scan_new_jobs)
+        self.run_worker(self._backfill_people, exclusive=False)
         self.sub_title = 'DRY RUN (KFIX_NO_PUSH)' if self.cfg.no_push else str(self.cfg.problems_dir)
+
+    async def _backfill_people(self) -> None:
+        """Jobs added by an older kfix have no author/assignees on their issue: look them up once."""
+        for job in list(self.jobs.values()):
+            issue = job.issue
+            if not issue or 'assignees' in issue or job.stage in jobs.FINISHED:
+                continue
+            try:
+                fresh = await github.fetch_issue(issue.get('repo') or self.cfg.issue_repo, int(issue['number']))
+            except Exception:  # noqa: BLE001 — cosmetic; try again at the next start
+                continue
+            issue['author'], issue['assignees'] = fresh['author'], fresh['assignees']
+            job.save(self.cfg.jobs_dir)
+            if job.problem == self.selected:
+                self.refresh_detail(job)
 
     # ---- hooks for the pipeline ----------------------------------------
     def job_changed(self, job: Job) -> None:
@@ -336,7 +354,11 @@ class KfixApp(App):
         md = f'# {job.problem}\n\n'
         if issue:
             md += f'**[#{issue["number"]}]({issue["url"]})** {issue["title"]}  \n'
-            md += f'labels: {", ".join(issue.get("labels", [])) or "-"} · state: {issue.get("state", "?")}\n\n---\n\n'
+            md += f'labels: {", ".join(issue.get("labels", [])) or "-"} · state: {issue.get("state", "?")}  \n'
+            if 'assignees' in issue:  # jobs added by an older kfix have no people recorded
+                assigned = ', '.join(github.format_person(a) for a in issue['assignees']) or 'nobody'
+                md += f'filed by: {github.format_person(issue.get("author"))} · assigned to: {assigned}'.replace('<', '&lt;')
+            md += '\n\n---\n\n'
             md += (issue.get('body') or '*(no body)*')
         else:
             md += '*(no GitHub issue — added by problem id)*'
@@ -359,7 +381,9 @@ class KfixApp(App):
             tabs = self.query_one('#detail', TabbedContent)
             if job.stage == jobs.FAILED:
                 tabs.active = 'tab-error'
-            elif job.stage in (jobs.REVIEW, jobs.FIXING):
+            elif job.stage == jobs.FIXING:
+                tabs.active = 'tab-issue'
+            elif job.stage == jobs.REVIEW:
                 tabs.active = 'tab-diff'
             elif job.stage in (jobs.TESTING,):
                 tabs.active = 'tab-log'
@@ -489,8 +513,22 @@ class KfixApp(App):
         self.busy.add(job.problem)
         try:
             with self.suspend():
-                proc = await asyncio.create_subprocess_exec(*argv, cwd=self.pipeline.dir(job))
-                await proc.wait()
+                # Other jobs keep running while the program has the terminal, so the app keeps trying to
+                # draw. Textual has stopped its output thread during a suspend and queues those writes in a
+                # small bounded queue: after ~30 of them the event loop blocks for good and kfix never comes
+                # back. So throw the writes away until the program exits; the screen is repainted below.
+                driver = self._driver
+                if driver is not None:
+                    driver.write = lambda data: None  # shadows the method on this instance only
+                try:
+                    proc = await asyncio.create_subprocess_exec(*argv, cwd=self.pipeline.dir(job))
+                    await proc.wait()
+                finally:
+                    if driver is not None:
+                        del driver.write
+            self.refresh(repaint=True, layout=True)
+            if self.screen is not None:
+                self.screen.refresh(repaint=True, layout=True)
             if job.stage == jobs.FAILED:
                 job.set_stage(jobs.FIXING)
             if not await self.pipeline.ready(job):
@@ -560,6 +598,19 @@ class KfixApp(App):
         message = self.query_one('#commit-msg', Input).value.strip()
         self._spawn(job, self.pipeline.approve(job, message))
 
+    async def _browser(self) -> list[str]:
+        """The `browser` config value, else the system's default web browser; [] if neither is usable."""
+        if self.cfg.browser:
+            return shlex.split(self.cfg.browser)
+        try:
+            proc = await asyncio.create_subprocess_exec('xdg-settings', 'get', 'default-web-browser',
+                                                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            out, _ = await proc.communicate()
+        except OSError:
+            return []
+        name = out.decode().strip().removesuffix('.desktop')
+        return [name] if name and shutil.which(name) else []
+
     def action_open_render(self) -> None:
         job = self._need_job()
         if not job:
@@ -571,9 +622,13 @@ class KfixApp(App):
             if not paths:
                 self.notify('rendering failed — see Log', severity='error')
                 return
-            for p in paths:
-                await asyncio.create_subprocess_exec('xdg-open', str(p), stdout=asyncio.subprocess.DEVNULL,
-                                                     stderr=asyncio.subprocess.DEVNULL)
+            # One browser for both the HTML and the PDF (xdg-open would send the PDF to the PDF handler,
+            # which may be a different browser).
+            browser = await self._browser()
+            cmds = [[*browser, *map(str, paths)]] if browser else [['xdg-open', str(p)] for p in paths]
+            for cmd in cmds:
+                await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL,
+                                                     stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
 
         self.run_worker(go, exclusive=False)
 
@@ -606,12 +661,16 @@ class KfixApp(App):
         def done(yes: bool | None) -> None:
             if not yes:
                 return
+            # Keep the cursor where it was: on the job that moves up into the dropped row (or the new last one).
+            order = [j.problem for j in sorted(self.jobs.values(), key=lambda j: j.created)]
+            at = order.index(job.problem)
+            order.remove(job.problem)
             job.path(self.cfg.jobs_dir).unlink(missing_ok=True)
             del self.jobs[job.problem]
-            self.selected = None
+            self.selected = order[min(at, len(order) - 1)] if order else None
             self.refresh_table()
-            if self.jobs:
-                self.select(next(iter(self.jobs)))
+            if self.selected:
+                self.select(self.selected)
             self.refresh_bindings()
 
         if job.stage in jobs.FINISHED:
@@ -621,4 +680,14 @@ class KfixApp(App):
 
 
 def run(cfg: Config) -> None:
-    KfixApp(cfg).run()
+    app = KfixApp(cfg)
+    app.run()
+    if (exc := getattr(app, '_exception', None)) is not None:
+        # Textual prints the traceback to the terminal only; keep a copy that survives the scrollback.
+        import traceback
+        try:
+            with open(cfg.error_log, 'a', encoding='utf-8') as f:
+                f.write(f'[{time.strftime("%F %T")}] kfix crashed:\n'
+                        + ''.join(traceback.format_exception(exc)) + '\n')
+        except OSError:
+            pass

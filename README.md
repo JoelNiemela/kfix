@@ -23,7 +23,7 @@ kfix doctor                              # lists anything still missing
 ## Use
 
 ```sh
-kfix add 355 349 xorsist     # issue numbers, issue URLs or problem ids
+kfix add 355 349 xorsist     # issue numbers, issue URLs or problem ids (a problem id finds its open issue)
 kfix add 349 diffrun         # issue whose title lacks the "problemid:" prefix
 kfix                         # the TUI (also picks up jobs added from another shell)
 kfix list | kfix doctor | kfix drop <problem>
@@ -45,7 +45,7 @@ an existing dirty clone is kept as is (its changes go straight to review).
 | `f` | fixing, review, failed | feedback to Claude (resumes its session) |
 | `y` | review | approve: commit (amends kfix's own unpushed commit), run both verifiers, push |
 | `m` | review | edit the commit message (Enter saves, Esc leaves) |
-| `o` | any (cloned) | render HTML + PDF of the working tree and open them |
+| `o` | any (cloned) | render HTML + PDF of the working tree and open both in the default web browser (`browser` in the config to choose another) |
 | `z` | any | toggle diff focus mode (trim long unchanged context) |
 | `x` | fixing, review, failed | discard all local changes (`reset --hard` to the starting commit + `clean -fd`) |
 | `R` | failed | retry the failed stage |
@@ -90,7 +90,9 @@ Red row + Error tab + terminal bell + `notify-send`, and a line in `~/problems/k
   focus_context = 80
   ```
 
-kfix only reads GitHub issues (`gh issue view`); it never comments, labels or closes them.
+kfix reads GitHub issues (`gh issue view` / `gh issue list`). Its only write is adding the label
+`ready for reinstall` to the issue after a real push (not in a dry run; `pushed_label` in the config, empty to turn off).
+It never comments on or closes issues.
 
 ## Tests
 

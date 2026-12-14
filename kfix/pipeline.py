@@ -103,6 +103,20 @@ class Pipeline:
         return bool(job.commit_sha and not job.pushed and await self._head(job) == job.commit_sha)
 
     # ---- creating jobs ---------------------------------------------------
+    async def issue_for_problem(self, problem: str) -> dict | None:
+        """The open issue for a problem added by id; None if there is none.
+
+        The issue list is fetched once and shared by adds made within a minute of each other."""
+        task, when = getattr(self, '_open_issues', (None, 0.0))
+        if task is None or time.time() - when > 60 or (task.done() and (task.cancelled() or task.exception())):
+            task = asyncio.ensure_future(github.open_issues(self.cfg.issue_repo))
+            self._open_issues = (task, time.time())
+        found = github.issues_for_problem(await asyncio.shield(task), problem)
+        if len(found) > 1:
+            listing = '; '.join(f'#{i["number"]} {i["title"]}' for i in found)
+            raise ValueError(f'{problem} has {len(found)} open issues, add the one to fix by number: {listing}')
+        return await github.add_people(found[0]) if found else None
+
     async def create_job(self, target: str, problem_override: str | None, existing: dict[str, Job]) -> Job:
         kind, value, repo = github.parse_target(target, self.cfg.issue_repo)
         issue = None
@@ -114,6 +128,7 @@ class Pipeline:
                                  f'add it as "{target} <problemid>"')
         else:
             problem = str(value)
+            issue = await self.issue_for_problem(problem)
         old = existing.get(problem)
         if old and old.stage not in jobs.FINISHED:
             raise ValueError(f'{problem} is already in the pipeline (stage {old.stage})')
@@ -133,6 +148,11 @@ class Pipeline:
         self._set(job, jobs.CLONING)
         d = self.dir(job)
         lf = self.log_file(job, 'clone')
+        if (d / '.git').is_dir() and [p.name for p in d.iterdir()] == ['.git'] and await self._head(job) is None:
+            # A clone that was killed half-way (e.g. kfix exited): nothing checked out and no commit.
+            # There is nothing of the user's in it, so start over.
+            log(f'{d} is an unfinished clone (no commit, no files): removing it and cloning again')
+            shutil.rmtree(d)
         if (d / '.git').is_dir():
             r = await runner.capture(['git', 'remote', 'get-url', 'origin'], cwd=d)
             if f'{self.cfg.org}/{job.problem}' not in r.output:
@@ -345,9 +365,26 @@ class Pipeline:
         if not r.ok:
             return await self._fail(job, jobs.PUSHING, f'git {" ".join(args)} failed:\n{r.output}')
         job.pushed = not self.cfg.no_push
-        self._set(job, jobs.DONE, 'dry run — not pushed' if self.cfg.no_push else f'pushed {job.commit_sha[:10] if job.commit_sha else ""}')
+        status = 'dry run — not pushed' if self.cfg.no_push else f'pushed {job.commit_sha[:10] if job.commit_sha else ""}'
+        note = ''
+        label = self.cfg.pushed_label
+        if job.pushed and job.issue and label:
+            # The fix is pushed either way, so a labelling problem is reported but never fails the job.
+            if label in job.issue.get('labels', []):
+                log(f'issue #{job.issue["number"]} already has the label {label!r}')
+            else:
+                try:
+                    await github.add_label(job.issue.get('repo') or self.cfg.issue_repo, int(job.issue['number']), label)
+                    job.issue.setdefault('labels', []).append(label)
+                    log(f'labelled issue #{job.issue["number"]} {label!r}')
+                    status += f', labelled "{label}"'
+                except Exception as e:  # noqa: BLE001
+                    log(f'could not label issue #{job.issue["number"]}: {e}')
+                    status += ', LABEL FAILED'
+                    note = f' — but adding the label "{label}" failed (see Log)'
+        self._set(job, jobs.DONE, status)
         self.hooks.attention(job, f'{job.problem}: {"dry-run push OK" if self.cfg.no_push else "pushed"}'
-                                  + (f' — {job.issue["url"]}' if job.issue else ''))
+                                  + (f' — {job.issue["url"]}' if job.issue else '') + note)
 
     async def discard(self, job: Job) -> None:
         """Throw away all local changes, including our unpushed commit."""

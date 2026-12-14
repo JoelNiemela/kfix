@@ -32,6 +32,8 @@ class Config:
         }
     )
     no_push: bool = False  # KFIX_NO_PUSH=1: push becomes `git push --dry-run`
+    browser: str = ''  # command for `o` (render+open); '' = the system's default web browser
+    pushed_label: str = 'ready for reinstall'  # added to the issue after a real push; '' = don't label
 
     @property
     def jobs_dir(self) -> Path:

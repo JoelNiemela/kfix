@@ -1,4 +1,4 @@
-"""Read-only GitHub access through `gh`. kfix never comments on or edits issues."""
+"""GitHub access through `gh`: reads issues; the only write is add_label(). kfix never comments on or closes issues."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import re
 _PROBLEM_ID = re.compile(r'^[a-z0-9]+$')
 _ISSUE_URL = re.compile(r'^https?://github\.com/([^/]+/[^/]+)/issues/(\d+)')
 _TITLE_ID = re.compile(r'^\s*`?([a-z0-9]+)`?\s*:')
+_FIELDS = 'number,title,body,url,labels,state,author,assignees'
+_EMAILS: dict[str, str | None] = {}
 
 
 def parse_target(arg: str, default_repo: str) -> tuple[str, str | int, str | None]:
@@ -32,7 +34,7 @@ def problem_id_from_title(title: str) -> str | None:
 
 async def fetch_issue(repo: str, number: int) -> dict:
     proc = await asyncio.create_subprocess_exec(
-        'gh', 'issue', 'view', str(number), '-R', repo, '--json', 'number,title,body,url,labels,state',
+        'gh', 'issue', 'view', str(number), '-R', repo, '--json', _FIELDS,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     out, err = await proc.communicate()
@@ -41,7 +43,74 @@ async def fetch_issue(repo: str, number: int) -> dict:
     data = json.loads(out)
     data['repo'] = repo
     data['labels'] = [lab['name'] for lab in data.get('labels', [])]
-    return data
+    return await add_people(data)
+
+
+async def _public_email(login: str) -> str | None:
+    """The e-mail address a user shows on their GitHub profile, if any (most users show none)."""
+    if login not in _EMAILS:
+        proc = await asyncio.create_subprocess_exec(
+            'gh', 'api', f'users/{login}', '--jq', '.email // ""',
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        out, _ = await proc.communicate()
+        if proc.returncode != 0:
+            return None  # not cached: may be a passing network problem
+        _EMAILS[login] = out.decode().strip() or None
+    return _EMAILS[login]
+
+
+async def add_people(issue: dict) -> dict:
+    """Reduce gh's author/assignees objects to {'login', 'email'} and look up the public e-mails."""
+    async def person(p: dict | None) -> dict | None:
+        login = (p or {}).get('login')
+        if not login:
+            return None
+        return {'login': login, 'email': p.get('email') or await _public_email(login)}
+
+    issue['author'] = await person(issue.get('author'))
+    issue['assignees'] = [q for q in [await person(a) for a in issue.get('assignees') or []] if q]
+    return issue
+
+
+def format_person(p: dict | None) -> str:
+    if not p or not p.get('login'):
+        return '?'
+    return f'{p["login"]} <{p["email"]}>' if p.get('email') else p['login']
+
+
+async def add_label(repo: str, number: int, label: str) -> None:
+    """Add a label to an issue (the only thing kfix ever writes to GitHub)."""
+    proc = await asyncio.create_subprocess_exec(
+        'gh', 'issue', 'edit', str(number), '-R', repo, '--add-label', label,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    _, err = await proc.communicate()
+    if proc.returncode != 0:
+        raise RuntimeError(f'gh issue edit {number} -R {repo} --add-label {label!r} failed: {err.decode().strip()}')
+
+
+
+
+async def open_issues(repo: str) -> list[dict]:
+    """All open issues of `repo`, in the same shape as fetch_issue()."""
+    proc = await asyncio.create_subprocess_exec(
+        'gh', 'issue', 'list', '-R', repo, '--state', 'open', '--limit', '5000', '--json', _FIELDS,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await proc.communicate()
+    if proc.returncode != 0:
+        raise RuntimeError(f'gh issue list -R {repo} failed: {err.decode().strip()}')
+    issues = json.loads(out)
+    for data in issues:
+        data['repo'] = repo
+        data['labels'] = [lab['name'] for lab in data.get('labels', [])]
+    return issues
+
+
+def issues_for_problem(issues: list[dict], problem: str) -> list[dict]:
+    """The issues whose title starts with "<problem>:", lowest number first."""
+    return sorted((i for i in issues if problem_id_from_title(i['title']) == problem), key=lambda i: i['number'])
 
 
 def parse_add_input(value: str) -> list[tuple[str, str | None]]:

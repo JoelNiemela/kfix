@@ -105,3 +105,19 @@ def test_parse_add_input():
     assert github.parse_add_input('355 349 xorsist') == [('355', None), ('349', None), ('xorsist', None)]
     assert github.parse_add_input('349 diffrun') == [('349', 'diffrun')]
     assert github.parse_add_input('diffrun roknet') == [('diffrun', None), ('roknet', None)]
+
+
+def test_issues_for_problem():
+    issues = [{'number': 483, 'title': 'magicalcrafting: "`A\'" rendered literally'},
+              {'number': 150, 'title': 'magicalcrafting: specify if recipe must follow strict ordering'},
+              {'number': 349, 'title': 'diffrun: broken LaTeX'},
+              {'number': 341, 'title': 'Scoring problems that are actually pass/fail problems'}]
+    assert [i['number'] for i in github.issues_for_problem(issues, 'magicalcrafting')] == [150, 483]
+    assert [i['number'] for i in github.issues_for_problem(issues, 'diffrun')] == [349]
+    assert github.issues_for_problem(issues, 'xorsist') == []
+
+
+def test_format_person():
+    assert github.format_person({'login': 'ann', 'email': 'ann@example.org'}) == 'ann <ann@example.org>'
+    assert github.format_person({'login': 'bob', 'email': None}) == 'bob'
+    assert github.format_person(None) == '?'
