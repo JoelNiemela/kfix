@@ -67,7 +67,7 @@ whole change is one word-level replacement in a statement → Claude's `COMMIT:`
 
 ### Test gate
 
-`verifyproblem -j 3` and `problemtools_llm/bin/verifyproblem.sh -j 3` must both report
+`verifyproblem -j 3` and `problemtools_llm/bin/verifyproblem.sh -j 3` run in parallel and must both report
 **0 errors** (warnings are fine). On failure kfix also runs the failing verifier on
 `origin/main` in a temporary worktree and tags each error `[pre-existing]` or `[NEW]`
 (diagnostic only — the gate stays zero errors). Missing compilers are flagged with a
@@ -86,6 +86,11 @@ change answers, delete submissions or weaken validators. Anything bigger is left
 explanation. Its changes go to review as usual (`y` amends the commit and tests again). A second
 test failure is final. If Claude changes nothing, the job fails at testing with Claude's explanation.
 The attempt resets on discard (`x`). Turn it off with `auto_test_fix = false`.
+
+**Parallel testing.** `test_concurrency` (default 2) is how many verifier runs, baseline checks
+included, go at once over all jobs. A job's two verifiers run side by side, and other jobs' runs
+take the free slots. Each run also uses `-j 3`, so on an 8-core machine 2–3 is sensible. Too many
+can make slow submissions time out and turn into spurious errors.
 
 ### Lessons (shared memory between Claude runs)
 
@@ -109,7 +114,7 @@ Red row + Error tab + terminal bell + `notify-send`, and a line in `~/problems/k
 
   ```toml
   claude_concurrency = 3
-  test_concurrency = 1
+  test_concurrency = 2   # verifier runs at once, over all jobs
   claude_model = "opus"
   focus_context = 80
   ```

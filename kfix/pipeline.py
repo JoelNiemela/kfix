@@ -357,23 +357,36 @@ class Pipeline:
         log = self._log(job)
         self._set(job, jobs.TESTING, 'queued')
         job.tests = {}
-        results: list[VerifyResult] = []
-        async with self.test_sem:
-            for name, argv in self.cfg.verifiers.items():
-                self._status(job, f'{name}…')
-                cmd = [a.replace('{dir}', str(self.dir(job))) for a in argv]
-                res = await runner.run(cmd, cwd=self.cfg.problems_dir, log_file=self.log_file(job, name), on_line=log)
-                vr = parse_output(name, res.output, res.returncode)
-                results.append(vr)
+        running: list[str] = []
+
+        def show(label: str, add: bool) -> None:
+            running.append(label) if add else running.remove(label)
+            self._status(job, ' + '.join(f'{r}…' for r in running) if running else 'queued')
+
+        async def verify(name: str, argv: list[str]) -> VerifyResult:
+            async with self.test_sem:  # one slot per verifier run, across all jobs
+                show(name, True)
+                try:
+                    cmd = [a.replace('{dir}', str(self.dir(job))) for a in argv]
+                    res = await runner.run(cmd, cwd=self.cfg.problems_dir, log_file=self.log_file(job, name), on_line=log)
+                finally:
+                    show(name, False)
+            vr = parse_output(name, res.output, res.returncode)
+            job.tests[name] = vr.to_dict()
+            log(vr.summary())
+            self.hooks.changed(job)
+            if not vr.passed:
+                async with self.test_sem:
+                    show(f'baseline {name}', True)
+                    try:
+                        await self._baseline(job, vr)
+                    finally:
+                        show(f'baseline {name}', False)
                 job.tests[name] = vr.to_dict()
-                log(vr.summary())
-                self.hooks.changed(job)
-            failed = [vr for vr in results if not vr.passed]
-            if failed:
-                self._status(job, 'baseline check…')
-                for vr in failed:
-                    await self._baseline(job, vr)
-                    job.tests[vr.name] = vr.to_dict()
+            return vr
+
+        results = await asyncio.gather(*(verify(n, a) for n, a in self.cfg.verifiers.items()))
+        failed = [vr for vr in results if not vr.passed]
         if failed:
             lines = []
             for vr in failed:
@@ -435,11 +448,12 @@ class Pipeline:
         """Diagnostic only: run the failing verifier on origin/<branch> and tag errors pre-existing/new."""
         log = self._log(job)
         d = self.dir(job)
-        parent = self.cfg.baseline_dir / f'{job.problem}-{int(time.time())}'
+        parent = self.cfg.baseline_dir / f'{job.problem}-{vr.name}-{time.time_ns()}'
         wt = parent / job.problem
         parent.mkdir(parents=True, exist_ok=True)
         lf = self.log_file(job, f'baseline-{vr.name}')
-        r = await runner.git(['worktree', 'add', '--detach', str(wt), f'origin/{self.cfg.branch}'], cwd=d, log_file=lf, on_line=log)
+        async with self.git_lock(job):  # baselines of several verifiers may run at once
+            r = await runner.git(['worktree', 'add', '--detach', str(wt), f'origin/{self.cfg.branch}'], cwd=d, log_file=lf, on_line=log)
         if not r.ok:
             vr.note = 'baseline check failed (git worktree add)'
             return
@@ -452,7 +466,8 @@ class Pipeline:
             vr.preexisting = [normalize_error(e, str(d)) in known for e in vr.errors]
             vr.note = f'baseline (origin/{self.cfg.branch}): {base.summary()}'
         finally:
-            await runner.git(['worktree', 'remove', '--force', str(wt)], cwd=d, log_file=lf)
+            async with self.git_lock(job):
+                await runner.git(['worktree', 'remove', '--force', str(wt)], cwd=d, log_file=lf)
             shutil.rmtree(parent, ignore_errors=True)
 
     async def push(self, job: Job) -> None:

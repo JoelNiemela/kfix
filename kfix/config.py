@@ -22,7 +22,7 @@ class Config:
     branch: str = 'main'
     error_log: Path = HOME / 'problems' / 'kfix-errors.log'
     claude_concurrency: int = 3
-    test_concurrency: int = 1
+    test_concurrency: int = 2  # verifier runs at once, over all jobs (each verifier also uses -j 3)
     claude_model: str | None = None
     focus_context: int = 60
     # name -> argv; "{dir}" is replaced by the problem directory
