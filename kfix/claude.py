@@ -7,11 +7,14 @@ from pathlib import Path
 
 # Read-only shell commands are allowed so that compound inspection commands (`cat a; wc -l b`) aren't
 # refused in -p mode. No `find` (it has -exec/-delete) and no interpreters.
+# `mv` is the one command that changes files: renames (e.g. a Python 2 submission to .py2) can't be done
+# with Edit/Write.
 ALLOWED_TOOLS = ','.join([
     'Read', 'Edit', 'Write', 'Glob', 'Grep',
     'Bash(problem2pdf:*)', 'Bash(problem2html:*)', 'Bash(pdftotext:*)',
     'Bash(ls:*)', 'Bash(cat:*)', 'Bash(head:*)', 'Bash(tail:*)', 'Bash(wc:*)', 'Bash(grep:*)',
     'Bash(diff:*)', 'Bash(file:*)', 'Bash(sort:*)', 'Bash(uniq:*)', 'Bash(echo:*)',
+    'Bash(mv:*)',
 ])
 
 STYLE_EXAMPLES = '''\
@@ -42,6 +45,7 @@ Rules:
 - If the statement exists in several languages (problem_statement/problem.*.tex) and the same
   error is present in the other languages, fix it there too.
 - Only edit files inside {problem_dir}. Do not create new files there, and do not run git.
+- To rename a file, use `mv` with both paths inside {problem_dir} (plain `mv`, not `git mv`).
 - If you change LaTeX, check that it renders, writing output ONLY under {render_dir}:
     problem2pdf -o {render_dir}/check.pdf {problem_dir}
     problem2html -d {render_dir}/html {problem_dir}
