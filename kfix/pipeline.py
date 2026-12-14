@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import heapq
+import itertools
 import json
 import shutil
 import time
@@ -18,6 +20,54 @@ from .verify import VerifyResult, normalize_error, parse_output
 
 # verifyproblem is Python: unbuffered, its lines arrive (and are timestamped in the logs) as they happen
 UNBUFFERED = {'PYTHONUNBUFFERED': '1'}
+
+
+class Slots:
+    """A semaphore that serves waiters by priority (lowest first), FIFO among equals."""
+
+    def __init__(self, n: int):
+        self.free = n
+        self._waiters: list[tuple] = []  # heap of (priority, seq, future)
+        self._seq = 0
+
+    def __call__(self, priority):
+        return _SlotsCtx(self, priority)
+
+    async def acquire(self, priority) -> None:
+        if self.free > 0 and not self._waiters:
+            self.free -= 1
+            return
+        fut = asyncio.get_running_loop().create_future()
+        self._seq += 1
+        heapq.heappush(self._waiters, (priority, self._seq, fut))
+        try:
+            await fut
+        except asyncio.CancelledError:
+            if fut.done() and not fut.cancelled():
+                self.release()  # the slot was handed to us just as we were cancelled
+            else:
+                self._waiters = [w for w in self._waiters if w[2] is not fut]
+                heapq.heapify(self._waiters)
+            raise
+
+    def release(self) -> None:
+        while self._waiters:
+            _, _, fut = heapq.heappop(self._waiters)
+            if not fut.done():
+                fut.set_result(None)  # the slot passes straight to the waiter
+                return
+        self.free += 1
+
+
+class _SlotsCtx:
+    def __init__(self, slots: Slots, priority):
+        self.slots, self.priority = slots, priority
+
+    async def __aenter__(self):
+        await self.slots.acquire(self.priority)
+
+    async def __aexit__(self, *exc):
+        self.slots.release()
 
 
 class Hooks(Protocol):
@@ -40,7 +90,10 @@ class Pipeline:
         self.cfg = cfg
         self.hooks = hooks
         self.claude_sem = asyncio.Semaphore(cfg.claude_concurrency)
-        self.test_sem = asyncio.Semaphore(cfg.test_concurrency)
+        # Verifier runs (baselines included) share test_concurrency slots. The problem that started testing
+        # first goes first, so its baseline checks don't queue behind every later problem's verifiers.
+        self.test_slots = Slots(cfg.test_concurrency)
+        self._test_ticket = itertools.count()
         self._git_locks: dict[str, asyncio.Lock] = {}
         self._claude_procs: dict[str, asyncio.subprocess.Process] = {}
         self._interrupted: set[str] = set()
@@ -361,6 +414,7 @@ class Pipeline:
         log = self._log(job)
         self._set(job, jobs.TESTING, 'queued')
         job.tests = {}
+        ticket = next(self._test_ticket)
         running: list[str] = []
 
         def show(label: str, add: bool) -> None:
@@ -368,26 +422,27 @@ class Pipeline:
             self._status(job, ' + '.join(f'{r}…' for r in running) if running else 'queued')
 
         async def verify(name: str, argv: list[str]) -> VerifyResult:
-            async with self.test_sem:  # one slot per verifier run, across all jobs
+            # One slot per verifier, held through its baseline check so that a later problem can't take
+            # the slot in between.
+            async with self.test_slots(ticket):
                 show(name, True)
                 try:
                     cmd = [a.replace('{dir}', str(self.dir(job))) for a in argv]
                     res = await runner.run(cmd, cwd=self.cfg.problems_dir, log_file=self.log_file(job, name), on_line=log,
-                                         env=UNBUFFERED)
+                                           env=UNBUFFERED)
                 finally:
                     show(name, False)
-            vr = parse_output(name, res.output, res.returncode)
-            job.tests[name] = vr.to_dict()
-            log(vr.summary())
-            self.hooks.changed(job)
-            if not vr.passed:
-                async with self.test_sem:
+                vr = parse_output(name, res.output, res.returncode)
+                job.tests[name] = vr.to_dict()
+                log(vr.summary())
+                self.hooks.changed(job)
+                if not vr.passed:
                     show(f'baseline {name}', True)
                     try:
                         await self._baseline(job, vr)
                     finally:
                         show(f'baseline {name}', False)
-                job.tests[name] = vr.to_dict()
+                    job.tests[name] = vr.to_dict()
             return vr
 
         results = await asyncio.gather(*(verify(n, a) for n, a in self.cfg.verifiers.items()))
