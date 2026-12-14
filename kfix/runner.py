@@ -40,6 +40,7 @@ async def run(
     if on_line:
         on_line(header)
     lines: list[str] = []
+    t0 = time.monotonic()
     logf = open(log_file, 'a', encoding='utf-8') if log_file else None
     try:
         if logf:
@@ -60,14 +61,14 @@ async def run(
                 break
             line = raw.decode('utf-8', errors='replace').rstrip('\n')
             lines.append(line)
-            if logf:
-                logf.write(line + '\n')
+            if logf:  # elapsed time per line, to see where a long run spends it (the TUI log has none)
+                logf.write(f'[+{time.monotonic() - t0:7.1f}s] {line}\n')
                 logf.flush()
             if on_line:
                 on_line(line)
         rc = await proc.wait()
         if logf:
-            logf.write(f'[exit {rc}]\n')
+            logf.write(f'[exit {rc} after {time.monotonic() - t0:.1f}s]\n')
     except FileNotFoundError as e:
         rc = 127
         msg = f'command not found: {e.filename}'

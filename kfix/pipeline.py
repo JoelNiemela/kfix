@@ -16,6 +16,10 @@ from .jobs import Job
 from .verify import VerifyResult, normalize_error, parse_output
 
 
+# verifyproblem is Python: unbuffered, its lines arrive (and are timestamped in the logs) as they happen
+UNBUFFERED = {'PYTHONUNBUFFERED': '1'}
+
+
 class Hooks(Protocol):
     def changed(self, job: Job) -> None: ...
     def log(self, job: Job, line: str) -> None: ...
@@ -368,7 +372,8 @@ class Pipeline:
                 show(name, True)
                 try:
                     cmd = [a.replace('{dir}', str(self.dir(job))) for a in argv]
-                    res = await runner.run(cmd, cwd=self.cfg.problems_dir, log_file=self.log_file(job, name), on_line=log)
+                    res = await runner.run(cmd, cwd=self.cfg.problems_dir, log_file=self.log_file(job, name), on_line=log,
+                                         env=UNBUFFERED)
                 finally:
                     show(name, False)
             vr = parse_output(name, res.output, res.returncode)
@@ -460,7 +465,7 @@ class Pipeline:
         try:
             argv = self.cfg.verifiers[vr.name]
             cmd = [a.replace('{dir}', str(wt)) for a in argv]
-            res = await runner.run(cmd, cwd=self.cfg.problems_dir, log_file=lf, on_line=log)
+            res = await runner.run(cmd, cwd=self.cfg.problems_dir, log_file=lf, on_line=log, env=UNBUFFERED)
             base = parse_output(vr.name, res.output, res.returncode)
             known = {normalize_error(e, str(wt)) for e in base.errors}
             vr.preexisting = [normalize_error(e, str(d)) in known for e in vr.errors]

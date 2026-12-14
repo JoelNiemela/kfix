@@ -109,6 +109,7 @@ Red row + Error tab + terminal bell + `notify-send`, and a line in `~/problems/k
 - State: `~/.local/state/kfix/jobs/<problem>.json` (survives restarts; running stages become
   "interrupted", retry with `R`)
 - Logs: `~/.local/state/kfix/logs/<problem>/{clone,claude-stream,git,verifyproblem,verifyproblem_llm,…}.log`
+  (each line is prefixed with the seconds since its command started, so slow phases stand out)
 - Renders: `~/.local/state/kfix/render/<problem>/`
 - Config (optional): `~/.config/kfix/config.toml`, e.g.
 
