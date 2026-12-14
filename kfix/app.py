@@ -59,6 +59,7 @@ class InputModal(ModalScreen[str | None]):
     DEFAULT_CSS = """
     InputModal { align: center middle; }
     InputModal > Vertical { width: 90; height: auto; border: thick $accent; background: $surface; padding: 1 2; }
+    InputModal Label { width: 100%; }
     """
     BINDINGS = [Binding('escape', 'cancel', 'Cancel')]
 
@@ -83,7 +84,9 @@ class InputModal(ModalScreen[str | None]):
 class ConfirmModal(ModalScreen[bool]):
     DEFAULT_CSS = """
     ConfirmModal { align: center middle; }
-    ConfirmModal > Vertical { width: 80; height: auto; border: thick $error; background: $surface; padding: 1 2; }
+    ConfirmModal > Vertical { width: 80; max-width: 95%; height: auto; border: thick $error; background: $surface; padding: 1 2; }
+    ConfirmModal Label { width: 100%; }  /* a Label is as wide as its text by default: long messages were cut off */
+    ConfirmModal #confirm-text { margin-bottom: 1; }
     """
     BINDINGS = [Binding('y', 'yes', 'Yes'), Binding('n,escape', 'no', 'No')]
 
@@ -93,7 +96,7 @@ class ConfirmModal(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical():
-            yield Label(self._text)
+            yield Label(self._text, id='confirm-text', markup=False)
             yield Label('[b]y[/b] = yes, [b]n[/b]/Esc = no')
 
     def action_yes(self) -> None:
