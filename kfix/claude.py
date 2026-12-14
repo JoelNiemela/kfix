@@ -25,7 +25,20 @@ Un-comment figure \\caption{}
 Replace transparent with white in the Danish flag figure, to fix dark-mode issues'''
 
 
-def build_prompt(problem_id: str, problem_dir: Path, issue: dict | None, render_dir: Path) -> str:
+def lessons_section(lessons_text: str, lessons_file: Path | None, interactive: bool) -> str:
+    known = (f'Lessons from earlier kfix runs (apply them where relevant):\n{lessons_text}\n\n' if lessons_text
+             else '')
+    if interactive and lessons_file:
+        how = f'append it as one `- ` bullet at the end of {lessons_file} (change nothing else in that file)'
+    else:
+        how = 'add a line of the form\nLESSON: <one or two sentences>\nbefore your COMMIT line'
+    return known + f'''If you hit a mistake or pitfall that will likely recur in OTHER Kattis problems (not one specific to
+this problem, and not already listed above), {how}. Only general, reusable lessons; most runs add none.
+'''
+
+
+def build_prompt(problem_id: str, problem_dir: Path, issue: dict | None, render_dir: Path,
+                 lessons_text: str = '', lessons_file: Path | None = None, interactive: bool = False) -> str:
     if issue:
         issue_txt = (
             f'GitHub issue #{issue["number"]} ({issue["url"]})\n'
@@ -52,10 +65,41 @@ Rules:
   The HTML statement uses MathJax for math: text inside \\texttt/\\mbox/\\text in math mode is shown literally.
 - If the issue is invalid, already fixed, or needs a decision from a human, change nothing and explain why.
 
+{lessons_section(lessons_text, lessons_file, interactive)}
 Finish your reply with exactly one line of the form
 COMMIT: <commit message>
 — a single-line commit message in this repository's style, e.g.:
 {STYLE_EXAMPLES}
+'''
+
+
+def build_test_fix_prompt(problem_dir: Path, errors: str, resumed: bool, lessons_text: str = '') -> str:
+    intro = ('' if resumed else
+             f'You are working on the Kattis problem package checked out at {problem_dir} '
+             '(legacy Kattis problem package format). A fix for a reported issue is already committed there.\n\n')
+    return f'''{intro}The fix was committed and the package was tested with verifyproblem. The tests failed with
+the errors below. [pre-existing] errors also occur on origin/main without the fix; [NEW] ones do not.
+The package must pass with zero errors before the fix can be pushed. You get one attempt to fix them.
+
+{errors}
+
+Rules:
+- Fix only these errors, with the smallest change. Do not work on anything else.
+- [NEW] errors were most likely caused by the fix: correct the fix.
+- Broken or outdated package parts may be repaired non-destructively, e.g. renaming a Python 2 file
+  from .py to .py2 with `mv`, fixing a syntax or compatibility error in a validator or submission,
+  or updating an outdated problem.yaml/config key.
+- Never delete or regenerate test data, never change expected answers, never delete submissions,
+  never change a submission's intended verdict, and never weaken a validator or checker.
+- If an error needs more than that (a real bug in the solutions or data, a missing toolchain, a
+  judgement call), leave it, change nothing for it, and explain why.
+- Only edit files inside {problem_dir}; do not run git. Your changes go to the user for review.
+
+{lessons_section(lessons_text, None, False)}
+Finish your reply with exactly one line of the form
+COMMIT: <commit message>
+— a single-line commit message describing the WHOLE change (the original fix plus anything you change
+now), in this repository's style.
 '''
 
 
@@ -69,9 +113,12 @@ def headless_cmd(prompt: str, render_dir: Path, resume: str | None = None, model
     return cmd
 
 
-def interactive_cmd(prompt: str, render_dir: Path, model: str | None = None) -> list[str]:
+def interactive_cmd(prompt: str, render_dir: Path, model: str | None = None,
+                    lessons_dir: Path | None = None) -> list[str]:
     # The prompt goes first: --add-dir is variadic and would swallow a trailing positional argument.
     cmd = ['claude', prompt, '--add-dir', str(render_dir)]
+    if lessons_dir:
+        cmd += ['--add-dir', str(lessons_dir)]
     if model:
         cmd += ['--model', model]
     return cmd

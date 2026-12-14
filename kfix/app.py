@@ -29,7 +29,7 @@ from textual.widgets import (
     TabPane,
 )
 
-from . import chardiff, claude, commitmsg, jobs
+from . import chardiff, claude, commitmsg, jobs, lessons
 from .config import Config
 from . import github
 from .github import parse_add_input
@@ -547,8 +547,10 @@ class KfixApp(App):
         if job := self._need_job():
             render = self.cfg.render_dir / job.problem / 'claude'
             render.mkdir(parents=True, exist_ok=True)
-            prompt = claude.build_prompt(job.problem, self.pipeline.dir(job), job.issue, render)
-            await self._foreground(job, claude.interactive_cmd(prompt, render, self.cfg.claude_model))
+            lf = self.cfg.lessons_file
+            prompt = claude.build_prompt(job.problem, self.pipeline.dir(job), job.issue, render,
+                                         lessons.read(lf), lf, interactive=True)
+            await self._foreground(job, claude.interactive_cmd(prompt, render, self.cfg.claude_model, lf.parent))
 
     async def action_edit(self) -> None:
         if job := self._need_job():

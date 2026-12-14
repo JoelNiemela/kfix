@@ -76,6 +76,24 @@ If a job failed testing and **every** error is `[pre-existing]`, `p` pushes it a
 confirmation. This is never done automatically, and is not offered when any error is new, could
 not be parsed, or a toolchain is missing.
 
+**One automatic Claude attempt.** The first time a job fails testing (with parsed errors and a clean
+working tree), kfix hands the errors, tagged `[pre-existing]`/`[NEW]`, to headless Claude, resuming
+its session if there is one. Claude may only fix those errors, and only non-destructively: it can
+correct the fix, or repair broken or outdated package parts (e.g. rename a Python 2 `.py` to `.py2`,
+fix a validator's syntax, update an outdated config key). It must not delete or regenerate data,
+change answers, delete submissions or weaken validators. Anything bigger is left for you, with an
+explanation. Its changes go to review as usual (`y` amends the commit and tests again). A second
+test failure is final. If Claude changes nothing, the job fails at testing with Claude's explanation.
+The attempt resets on discard (`x`). Turn it off with `auto_test_fix = false`.
+
+### Lessons (shared memory between Claude runs)
+
+`~/.local/share/kfix/lessons.md` (`lessons_file`) holds general lessons, one `- ` bullet each, and
+every Claude prompt includes them. A headless Claude adds one by putting a `LESSON: …` line in its
+reply; kfix appends it with the date and problem id, skipping duplicates, and logs it. An interactive
+Claude appends the bullet itself (the file's folder is added with `--add-dir`). The file is created
+with a Python 2 `.py` → `.py2` lesson. Edit or prune it by hand whenever you like.
+
 ### Failures
 
 Red row + Error tab + terminal bell + `notify-send`, and a line in `~/problems/kfix-errors.log`.

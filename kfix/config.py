@@ -10,6 +10,7 @@ import tomllib
 
 HOME = Path.home()
 STATE_DIR = Path(os.environ.get('XDG_STATE_HOME', HOME / '.local' / 'state')) / 'kfix'
+DATA_DIR = Path(os.environ.get('XDG_DATA_HOME', HOME / '.local' / 'share')) / 'kfix'
 CONFIG_FILE = Path(os.environ.get('XDG_CONFIG_HOME', HOME / '.config')) / 'kfix' / 'config.toml'
 
 
@@ -34,6 +35,8 @@ class Config:
     no_push: bool = False  # KFIX_NO_PUSH=1: push becomes `git push --dry-run`
     browser: str = ''  # command for `o` (render+open); '' = the system's default web browser
     pushed_label: str = 'ready for reinstall'  # added to the issue after a real push; '' = don't label
+    lessons_file: Path = DATA_DIR / 'lessons.md'  # shared memory of Claude runs (kfix/lessons.py)
+    auto_test_fix: bool = True  # when tests fail, give headless Claude one attempt to fix the errors
 
     @property
     def jobs_dir(self) -> Path:
@@ -59,11 +62,13 @@ def load() -> Config:
         for key, value in data.items():
             if not hasattr(cfg, key):
                 raise SystemExit(f'{CONFIG_FILE}: unknown key {key!r}')
-            if key in ('problems_dir', 'error_log'):
+            if key in ('problems_dir', 'error_log', 'lessons_file'):
                 value = Path(os.path.expanduser(value))
             setattr(cfg, key, value)
     if os.environ.get('KFIX_NO_PUSH') not in (None, '', '0'):
         cfg.no_push = True
     for d in (cfg.jobs_dir, cfg.logs_dir, cfg.render_dir, cfg.baseline_dir):
         d.mkdir(parents=True, exist_ok=True)
+    from . import lessons
+    lessons.ensure(cfg.lessons_file)
     return cfg

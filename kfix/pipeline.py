@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Protocol
 
-from . import chardiff, claude, github, jobs, runner
+from . import chardiff, claude, commitmsg, github, jobs, lessons, runner
 from .config import Config
 from .jobs import Job
 from .verify import VerifyResult, normalize_error, parse_output
@@ -196,17 +196,25 @@ class Pipeline:
         else:
             self.hooks.attention(job, f'{job.problem}: cloned — press c (Claude), C (interactive) or e (edit)')
 
-    async def run_claude(self, job: Job, feedback: str | None = None) -> None:
+    async def run_claude(self, job: Job, feedback: str | None = None, test_errors: tuple[str, str] | None = None) -> None:
+        """Headless Claude: the first fix, feedback on it (resumed), or with test_errors = (errors for
+        Claude, the TESTING failure message) its one attempt at the errors of a failed test run."""
         log = self._log(job)
-        self._set(job, jobs.CLAUDE, 'queued')
+        self._set(job, jobs.CLAUDE, 'queued' if not test_errors else 'queued (fixing test errors)')
+        known_lessons = lessons.read(self.cfg.lessons_file)
         async with self.claude_sem:
-            self._status(job, 'running')
+            self._status(job, 'running' if not test_errors else 'fixing test errors')
             render = self.cfg.render_dir / job.problem / 'claude'
             render.mkdir(parents=True, exist_ok=True)
-            if feedback and job.claude_session:
+            if test_errors:
+                resumed = bool(job.claude_session)
+                prompt = claude.build_test_fix_prompt(self.dir(job), test_errors[0], resumed,
+                                                      '' if resumed else known_lessons)
+                cmd = claude.headless_cmd(prompt, render, resume=job.claude_session, model=self.cfg.claude_model)
+            elif feedback and job.claude_session:
                 cmd = claude.headless_cmd(feedback, render, resume=job.claude_session, model=self.cfg.claude_model)
             else:
-                prompt = claude.build_prompt(job.problem, self.dir(job), job.issue, render)
+                prompt = claude.build_prompt(job.problem, self.dir(job), job.issue, render, known_lessons)
                 if feedback:
                     prompt += f'\n\nAdditional instructions from the user:\n{feedback}\n'
                 cmd = claude.headless_cmd(prompt, render, model=self.cfg.claude_model)
@@ -228,9 +236,23 @@ class Pipeline:
             res = await runner.run(cmd, cwd=self.dir(job), log_file=raw_lf, on_line=on_line)
         if facts.get('session_id'):
             job.claude_session = facts['session_id']
-        job.claude_result = facts.get('result') or job.claude_result
+        result = facts.get('result')
+        added = lessons.append(self.cfg.lessons_file, lessons.from_claude(result), job.problem)
+        for lesson in added:
+            log(f'new lesson saved to {self.cfg.lessons_file}: {lesson}')
+        if test_errors:
+            if result and commitmsg.from_claude(result):
+                job.claude_result = result
+            if res.returncode != 0 or facts.get('is_error') or not await self.dirty(job):
+                what = 'failed' if res.returncode != 0 or facts.get('is_error') else 'changed nothing'
+                return await self._fail(job, jobs.TESTING, f'{test_errors[1]}\n\nClaude\'s attempt to fix the test errors '
+                                        f'{what}:\n{result or res.output[-2000:]}')
+            log('Claude changed the package to fix the test errors — review the change')
+            await self.ready(job)
+            return
+        job.claude_result = result or job.claude_result
         if res.returncode != 0 or facts.get('is_error'):
-            return await self._fail(job, jobs.CLAUDE, f'claude exited {res.returncode}:\n{facts.get("result") or res.output[-2000:]}')
+            return await self._fail(job, jobs.CLAUDE, f'claude exited {res.returncode}:\n{result or res.output[-2000:]}')
         if await self.has_fix(job):
             await self.ready(job)
         else:
@@ -325,8 +347,28 @@ class Pipeline:
                     lines.append(f'  {tag}{e.splitlines()[0]}')
                 if vr.note:
                     lines.append(f'  {vr.note}')
-            return await self._fail(job, jobs.TESTING, '\n'.join(lines))
+            message = '\n'.join(lines)
+            fixable = [vr for vr in failed if vr.errors]
+            if self.cfg.auto_test_fix and fixable and not job.test_fix_tried and not await self.dirty(job):
+                job.test_fix_tried = True
+                log('tests failed: giving Claude one attempt to fix the errors')
+                return await self.run_claude(job, test_errors=(self._errors_for_claude(fixable), message))
+            return await self._fail(job, jobs.TESTING, message)
         await self.push(job)
+
+    @staticmethod
+    def _errors_for_claude(failed: list[VerifyResult], limit: int = 12000) -> str:
+        parts = []
+        for vr in failed:
+            parts.append(f'{vr.name}: {vr.summary()}')
+            for i, e in enumerate(vr.errors):
+                tag = ''
+                if vr.preexisting is not None and i < len(vr.preexisting):
+                    tag = '[pre-existing] ' if vr.preexisting[i] else '[NEW] '
+                e = e if len(e) <= 2000 else e[:2000] + ' …(cut)'
+                parts.append(f'- {tag}{e}')
+        text = '\n'.join(parts)
+        return text if len(text) <= limit else text[:limit] + '\n…(more errors cut)'
 
     @staticmethod
     def ignorable_errors(job: Job) -> int:
@@ -418,6 +460,7 @@ class Pipeline:
             await runner.git(['clean', '-fd'], cwd=d, log_file=lf, on_line=log)
         job.commit_sha = None
         job.tests = {}
+        job.test_fix_tried = False
         self._set(job, jobs.FIXING, 'changes discarded')
 
     async def retry(self, job: Job) -> None:

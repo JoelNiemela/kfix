@@ -46,6 +46,7 @@ class Job:
     base_sha: str | None = None        # HEAD when the job started fixing
     pushed: bool = False
     tests: dict = field(default_factory=dict)  # verifier name -> VerifyResult.to_dict()
+    test_fix_tried: bool = False       # Claude already had its one automatic attempt at the test errors
 
     # ---- persistence -------------------------------------------------
     def path(self, jobs_dir: Path) -> Path:
