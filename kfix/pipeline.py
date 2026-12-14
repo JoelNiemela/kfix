@@ -255,8 +255,8 @@ class Pipeline:
         if files:  # make new files show up in the diff (and get committed by `git add -A`)
             await runner.capture(['git', 'add', '--intent-to-add', '--', *files], cwd=d)
         base = 'HEAD'
-        if job.commit_sha and not job.pushed and job.base_sha and await self._head(job) == job.commit_sha:
-            base = job.base_sha  # show the whole fix, including our unpushed commit
+        if job.commit_sha and job.base_sha and await self._head(job) == job.commit_sha:
+            base = job.base_sha  # show the whole fix: our commit, also after it has been pushed (job done)
         r = await runner.capture(['git', '--no-optional-locks', 'diff', '--no-color', '--no-ext-diff', '-U2', base], cwd=d)
         return DiffInfo(r.output, chardiff.parse_unified(r.output), base)
 
