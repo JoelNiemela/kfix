@@ -50,7 +50,7 @@ an existing dirty clone is kept as is (its changes go straight to review).
 | `z` | any | toggle diff focus mode (trim long unchanged context) |
 | `x` | fixing, review, failed | discard all local changes (`reset --hard` to the starting commit + `clean -fd`) |
 | `R` | failed | retry the failed stage |
-| `p` | failed at testing, every error pre-existing | push anyway (asks first; never automatic) |
+| `p` | failed at testing, or in review after Claude's attempt at the test errors; every error pre-existing | push the tested commit anyway (asks first; never automatic). Changes made since that commit (Claude's attempt) are discarded |
 | `d` | any | drop the job (clone is kept) |
 
 ### Diff tab

@@ -311,10 +311,13 @@ class Pipeline:
         if test_errors:
             if result and commitmsg.from_claude(result):
                 job.claude_result = result
-            if res.returncode != 0 or facts.get('is_error') or not await self.dirty(job):
+            if not await self.dirty(job):
                 what = 'failed' if res.returncode != 0 or facts.get('is_error') else 'changed nothing'
                 return await self._fail(job, jobs.TESTING, f'{test_errors[1]}\n\nClaude\'s attempt to fix the test errors '
                                         f'{what}:\n{result or res.output[-2000:]}')
+            if res.returncode != 0 or facts.get('is_error'):
+                log(f'Claude stopped with an error after changing files: {(result or "")[:300]}')
+            # p still pushes the tested commit without these changes, if its errors were all pre-existing
             log('Claude changed the package to fix the test errors — review the change')
             await self.ready(job)
             return
@@ -414,6 +417,7 @@ class Pipeline:
         log = self._log(job)
         self._set(job, jobs.TESTING, 'queued')
         job.tests = {}
+        job.tested_sha = job.commit_sha
         ticket = next(self._test_ticket)
         running: list[str] = []
 
@@ -485,8 +489,16 @@ class Pipeline:
 
     @staticmethod
     def ignorable_errors(job: Job) -> int:
-        """Number of test errors if the job failed testing ONLY on pre-existing errors, else 0."""
-        if job.stage != jobs.FAILED or job.failed_stage != jobs.TESTING or not job.tests:
+        """Number of test errors if the tested commit failed ONLY on pre-existing errors, else 0.
+
+        That is when the job failed testing, or is in review with changes from Claude's attempt at the
+        test errors on top of the tested commit (pushing then discards those changes)."""
+        # tested_sha is None for jobs tested by an older kfix: their tests are for commit_sha
+        if not job.tests or job.tested_sha not in (None, job.commit_sha):
+            return 0
+        failed_testing = job.stage == jobs.FAILED and job.failed_stage == jobs.TESTING
+        after_attempt = job.stage == jobs.REVIEW and job.test_fix_tried
+        if not (failed_testing or after_attempt):
             return 0
         failed = [vr for vr in map(VerifyResult.from_dict, job.tests.values()) if not vr.passed]
         if not failed or not all(vr.only_preexisting for vr in failed):
@@ -498,7 +510,15 @@ class Pipeline:
         n = self.ignorable_errors(job)
         if not n:
             return await self._fail(job, jobs.TESTING, (job.error or '') + '\n\nnot pushed: not all errors are pre-existing')
-        self._log(job)(f'pushing although the tests failed: the user chose to ignore {n} pre-existing error(s)')
+        log = self._log(job)
+        if await self.dirty(job) and await self._head(job) == job.commit_sha:
+            # Claude's attempt (uncommitted) didn't solve it: back to exactly the commit that was tested.
+            log(f'discarding changes made after the tested commit {job.commit_sha[:10]}')
+            lf = self.log_file(job, 'git')
+            async with self.git_lock(job):
+                await runner.git(['reset', '--hard', job.commit_sha], cwd=self.dir(job), log_file=lf, on_line=log)
+                await runner.git(['clean', '-fd'], cwd=self.dir(job), log_file=lf, on_line=log)
+        log(f'pushing although the tests failed: the user chose to ignore {n} pre-existing error(s)')
         await self.push(job)
         if job.stage == jobs.DONE:
             job.status += f' ({n} pre-existing test error(s) ignored)'

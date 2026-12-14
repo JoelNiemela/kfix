@@ -46,6 +46,7 @@ class Job:
     base_sha: str | None = None        # HEAD when the job started fixing
     pushed: bool = False
     tests: dict = field(default_factory=dict)  # verifier name -> VerifyResult.to_dict()
+    tested_sha: str | None = None      # the commit that `tests` are the results for
     test_fix_tried: bool = False       # Claude already had its one automatic attempt at the test errors
 
     # ---- persistence -------------------------------------------------

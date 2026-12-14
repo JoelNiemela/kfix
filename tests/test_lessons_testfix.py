@@ -119,3 +119,17 @@ def test_disabled(tmp_path, monkeypatch):
     cfg.auto_test_fix = False
     asyncio.run(pl.test(job))
     assert job.stage == jobs.FAILED and state['claude_cmds'] == []
+
+
+def test_attempt_error_after_changes_goes_to_review(tmp_path, monkeypatch):
+    pl, job, state, _ = setup(tmp_path, monkeypatch, claude_changes=True)
+
+    async def fake_run(cmd, **kw):
+        if cmd[0] == 'claude':
+            state['dirty'] = True
+            kw['on_line']('{"type": "result", "subtype": "error_max_turns", "result": "ran out", "is_error": true}')
+            return SimpleNamespace(ok=False, returncode=1, output='')
+        return SimpleNamespace(ok=False, returncode=1, output='')
+    monkeypatch.setattr(runner, 'run', fake_run)
+    asyncio.run(pl.test(job))
+    assert job.stage == jobs.REVIEW

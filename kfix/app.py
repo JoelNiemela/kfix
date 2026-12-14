@@ -691,6 +691,8 @@ class KfixApp(App):
         self.push_screen(ConfirmModal(
             f'Push {job.problem} although the tests failed? All {n} error(s) (counted per verifier) are also on origin/{self.cfg.branch}'
             f' (pre-existing), none is new.'
+            + (f' The changes made since the tested commit {job.commit_sha[:10]} (Claude\'s attempt at the errors)'
+               ' are discarded first.' if job.stage == jobs.REVIEW else '')
             + (f' The issue will be labelled "{self.cfg.pushed_label}".' if job.issue and self.cfg.pushed_label else '')), done)
 
     def action_drop(self) -> None:
