@@ -28,6 +28,14 @@ class VerifyResult:
     def passed(self) -> bool:
         return self.n_errors == 0 and self.returncode == 0
 
+    @property
+    def only_preexisting(self) -> bool:
+        """Failed, but every error was also found on the baseline (origin) by the baseline check."""
+        return (not self.passed and not self.missing_toolchains and bool(self.errors)
+                and self.n_errors == len(self.errors)
+                and self.preexisting is not None and len(self.preexisting) == len(self.errors)
+                and all(self.preexisting))
+
     def summary(self) -> str:
         if self.n_errors is None:
             return f'{self.name}: no summary line (exit {self.returncode})'

@@ -63,3 +63,27 @@ def test_label_failure_does_not_fail_the_job(tmp_path, monkeypatch):
     job, calls, hooks = push(tmp_path, monkeypatch, gh_fails=True)
     assert len(calls) == 1 and job.stage == jobs.DONE and 'LABEL FAILED' in job.status
     assert 'failed' in hooks.notes[-1]
+
+
+def _job(tests, stage=jobs.FAILED, failed_stage=jobs.TESTING):
+    return Job(problem='p', target='p', stage=stage, failed_stage=failed_stage, tests=tests)
+
+
+def _vr(errors, pre, n=None, rc=1, missing=()):
+    return {'name': 'v', 'returncode': rc, 'errors': errors, 'warnings': [], 'n_errors': len(errors) if n is None else n,
+            'n_warnings': 0, 'table': '', 'missing_toolchains': list(missing), 'preexisting': pre, 'note': ''}
+
+
+def test_ignorable_only_when_every_error_is_preexisting():
+    ig = pipeline.Pipeline.ignorable_errors
+    ok = {'a': _vr(['e1', 'e2'], [True, True]), 'b': _vr([], None, rc=0)}
+    assert ig(_job(ok)) == 2
+    assert ig(_job({'a': _vr(['e1', 'e2'], [True, False])})) == 0          # one new error
+    assert ig(_job({'a': _vr(['e1'], None)})) == 0                          # baseline did not run
+    assert ig(_job({'a': _vr(['e1'], [True], n=2)})) == 0                   # an error we could not parse
+    assert ig(_job({'a': _vr([], [], n=0, rc=1)})) == 0                     # verifier crashed without errors
+    assert ig(_job({'a': _vr(['e1'], [True], missing=['scalac'])})) == 0    # missing toolchain
+    assert ig(_job({'a': _vr(['e1'], [True]), 'b': _vr(['x'], [False])})) == 0
+    assert ig(_job(ok, failed_stage=jobs.PUSHING)) == 0
+    assert ig(_job(ok, stage=jobs.REVIEW, failed_stage=None)) == 0
+    assert ig(_job({})) == 0

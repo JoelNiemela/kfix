@@ -49,6 +49,7 @@ an existing dirty clone is kept as is (its changes go straight to review).
 | `z` | any | toggle diff focus mode (trim long unchanged context) |
 | `x` | fixing, review, failed | discard all local changes (`reset --hard` to the starting commit + `clean -fd`) |
 | `R` | failed | retry the failed stage |
+| `p` | failed at testing, every error pre-existing | push anyway (asks first; never automatic) |
 | `d` | any | drop the job (clone is kept) |
 
 ### Diff tab
@@ -70,6 +71,10 @@ whole change is one word-level replacement in a statement → Claude's `COMMIT:`
 `origin/main` in a temporary worktree and tags each error `[pre-existing]` or `[NEW]`
 (diagnostic only — the gate stays zero errors). Missing compilers are flagged with a
 `kfix doctor` hint.
+
+If a job failed testing and **every** error is `[pre-existing]`, `p` pushes it anyway after a
+confirmation. This is never done automatically, and is not offered when any error is new, could
+not be parsed, or a toolchain is missing.
 
 ### Failures
 

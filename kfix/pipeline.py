@@ -328,6 +328,27 @@ class Pipeline:
             return await self._fail(job, jobs.TESTING, '\n'.join(lines))
         await self.push(job)
 
+    @staticmethod
+    def ignorable_errors(job: Job) -> int:
+        """Number of test errors if the job failed testing ONLY on pre-existing errors, else 0."""
+        if job.stage != jobs.FAILED or job.failed_stage != jobs.TESTING or not job.tests:
+            return 0
+        failed = [vr for vr in map(VerifyResult.from_dict, job.tests.values()) if not vr.passed]
+        if not failed or not all(vr.only_preexisting for vr in failed):
+            return 0
+        return sum(len(vr.errors) for vr in failed)
+
+    async def push_ignoring_preexisting(self, job: Job) -> None:
+        """The user's explicit override of the zero-error gate; never called automatically."""
+        n = self.ignorable_errors(job)
+        if not n:
+            return await self._fail(job, jobs.TESTING, (job.error or '') + '\n\nnot pushed: not all errors are pre-existing')
+        self._log(job)(f'pushing although the tests failed: the user chose to ignore {n} pre-existing error(s)')
+        await self.push(job)
+        if job.stage == jobs.DONE:
+            job.status += f' ({n} pre-existing test error(s) ignored)'
+            self.hooks.changed(job)
+
     async def _baseline(self, job: Job, vr: VerifyResult) -> None:
         """Diagnostic only: run the failing verifier on origin/<branch> and tag errors pre-existing/new."""
         log = self._log(job)

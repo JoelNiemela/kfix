@@ -146,6 +146,7 @@ class KfixApp(App):
         Binding('z', 'toggle_focus', 'Diff focus'),
         Binding('x', 'discard', 'Discard'),
         Binding('R,shift+r', 'retry', 'Retry'),
+        Binding('p', 'push_anyway', 'Push anyway'),
         Binding('d', 'drop', 'Drop'),
         Binding('q', 'quit', 'Quit'),
     ]
@@ -459,6 +460,7 @@ class KfixApp(App):
             'open_render': cloned and not busy,
             'discard': fixable and not busy and cloned,
             'retry': job.stage == jobs.FAILED and not busy,
+            'push_anyway': not busy and self.pipeline.ignorable_errors(job) > 0,
             'drop': not busy,
         }
         if action in rules:
@@ -652,6 +654,24 @@ class KfixApp(App):
     def action_retry(self) -> None:
         if job := self._need_job():
             self._spawn(job, self.pipeline.retry(job))
+
+    def action_push_anyway(self) -> None:
+        job = self._need_job()
+        if not job:
+            return
+        n = self.pipeline.ignorable_errors(job)
+        if not n:
+            self.notify('only possible when the tests failed and every error is [pre-existing]', severity='warning')
+            return
+
+        def done(yes: bool | None) -> None:
+            if yes:
+                self._spawn(job, self.pipeline.push_ignoring_preexisting(job))
+
+        self.push_screen(ConfirmModal(
+            f'Push {job.problem} although the tests failed? All {n} error(s) (counted per verifier) are also on origin/{self.cfg.branch}'
+            f' (pre-existing), none is new.'
+            + (f' The issue will be labelled "{self.cfg.pushed_label}".' if job.issue and self.cfg.pushed_label else '')), done)
 
     def action_drop(self) -> None:
         job = self._need_job()
