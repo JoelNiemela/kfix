@@ -204,6 +204,7 @@ class KfixApp(App):
                 job.failed_stage = job.stage
                 job.stage = jobs.FAILED
                 job.error = f'interrupted while {job.failed_stage} (kfix was restarted) — press R to retry'
+                job.status = 'interrupted by restart'  # not the stale live status, e.g. "queued"
                 job.save(self.cfg.jobs_dir)
         for job in self.jobs.values():
             if job.stage == jobs.NEW:
