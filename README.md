@@ -40,10 +40,10 @@ an existing dirty clone is kept as is (its changes go straight to review).
 | key | stage | action |
 |---|---|---|
 | `a` | any | add issues / problems |
-| `s` | any | search for issues (asks what to look for): the search is a job of its own, and each finding becomes a draft job |
+| `s` | any | search for issues (asks what to look for): each finding becomes a draft job. `s` again stops a running search |
 | `c` | fixing, review, failed | headless Claude fix (`claude -p`, runs in parallel; output in the Log tab) |
 | `C` | fixing, review, failed | interactive Claude in the problem dir (suspends the TUI) |
-| `i` | claude (running or queued), searching | interrupt headless Claude, or stop a search (asks first; its drafts are kept). What it changed so far goes to review; `f` resumes its session |
+| `i` | claude (running or queued) | interrupt headless Claude (asks first). What it changed so far goes to review; `f` resumes its session |
 | `e` | fixing, review, failed | open `$EDITOR` on `problem_statement/problem*.tex` (on a draft: edit its title, description and labels) |
 | `r` | fixing, failed | done editing elsewhere → review |
 | `f` | fixing, review, failed | feedback to Claude (resumes its session) |
@@ -64,12 +64,7 @@ default Sonnet) that reads statements on open.kattis.com and the issue tracker. 
 write to GitHub: its tools are read-only (`curl`, `gh issue list/view`). Each finding it verifies becomes
 a job in the **draft** stage as soon as it's found, in the issue-list format (title `<problemid>: …`, a
 quoted context). Findings already in an open issue, or for a problem with an active job, are skipped; at
-most `search_max_drafts` (20) per search.
-
-The search itself is a job, `search-<date>-<time>`: its row shows how many drafts it has found, its Log
-tab shows Claude's output, the Issue tab lists the drafts, `i` stops it (drafts found so far are kept),
-`R` reruns a failed one and `d` removes it. Several searches can run at once. A search started with
-`kfix search` in another shell shows up too; stop that one with Ctrl-C there.
+most `search_max_drafts` (20) per search. Its log is in `logs/_search/`.
 
 **Nothing is filed without you.** On a draft: `e` edits it, `d` rejects it, `y` shows exactly what would
 be filed and files it to the issue tracker only if you answer `y` again. Then the job continues as if
