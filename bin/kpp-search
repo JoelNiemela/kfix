@@ -81,6 +81,23 @@ def all_problem_ids(max_age: float = 86400) -> list[str]:
     return ids
 
 
+def tex(math: str) -> str:
+    """Math as Kattis's HTML gives it (`x_ i`, `10^ q`, `\\{ 0,\\ldots , n\\} `, `\\pi `) back to plain LaTeX."""
+    math = re.sub(r'([_^]) (?=[\w{\\])', r'\1', math)
+    math = re.sub(r'\\([{}]) ', r'\\\1', math)
+    math = re.sub(r' \\\}', r'\\}', math)
+    math = re.sub(r'(\\[a-zA-Z]+) (?=[,;.)\]}])', r'\1', math)
+    math = re.sub(r'(\\[,;:!]) ', r'\1', math)
+    return re.sub(r'(\\[a-zA-Z]+|\\[{}]|[}]) +$', r'\1', math)
+
+
+def clean_math(text: str) -> str:
+    """Every formula as $…$ LaTeX (not as rendered for the web page)."""
+    text = re.sub(r'\\\((.+?)\\\)', lambda m: f'${tex(m.group(1))}$', text, flags=re.S)
+    text = re.sub(r'\\\[(.+?)\\\]', lambda m: f'\\[{tex(m.group(1))}\\]', text, flags=re.S)
+    return re.sub(r'(?<!\$)\$(?!\$)([^$]+?)\$', lambda m: f'${tex(m.group(1))}$', text)
+
+
 _BLOCK = re.compile(r'</?(p|div|br|li|ul|ol|h[1-6]|tr|table|pre|section|figure|figcaption|blockquote)\b[^>]*>', re.I)
 
 
@@ -107,7 +124,7 @@ def statement_text(page: str) -> tuple[str, str]:
         if ln or (out and out[-1]):
             out.append(ln)
     paragraphs = '\n'.join(out).strip().split('\n\n')
-    return title, '\n\n'.join(' '.join(p.split('\n')) for p in paragraphs)
+    return title, clean_math('\n\n'.join(' '.join(p.split('\n')) for p in paragraphs))
 
 
 # ---- GitHub (read-only) ----------------------------------------------------------------------------------
@@ -214,10 +231,13 @@ def batch_prompt(request: str, statements: list[dict]) -> str:
 </request>
 
 Below are {len(statements)} statements from open.kattis.com (a problem in several languages appears once
-per language; say which language in the description), converted from HTML to text: math is TeX source
-between \\( \\) or $ $, table cells are separated by |, images are [image]. Spacing and line breaks come from
-the conversion: they are not issues. Neither is anything in the sample input/output. Statements may be in
-other languages than English: judge them in their language.
+per language; say which language in the description), taken from the web page: math is between $ $ (as
+LaTeX), table cells are separated by |, images are [image]. The statements are written in LaTeX; the web
+page is only a rendering of it, and the issues are filed against the LaTeX. So:
+- Never quote HTML or how the page renders: quote words as they read, and math as LaTeX in $…$.
+- Never report what can come from the rendering: spacing, line breaks, missing or extra spaces next to
+  math, symbols or markup. Nothing in the sample input/output either.
+Statements may be in other languages than English: judge them in their language.
 
 Rules:
 - Report only real, clear problems that the request asks for, quoting the text exactly. No matters of taste
