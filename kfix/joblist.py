@@ -7,6 +7,7 @@ own content, and only rows whose content changed are repainted.
 """
 from __future__ import annotations
 
+from rich.segment import Segment
 from rich.style import Style
 from rich.text import Text
 from textual import events
@@ -21,6 +22,29 @@ Cells = tuple  # (problem, issue, stage, time): each a str or a rich Text
 
 def _text(value) -> Text:
     return value.copy() if isinstance(value, Text) else Text(str(value))
+
+
+def _styled_runs(t: Text):
+    """(text, style) runs of a Text, with its spans resolved (no Console needed)."""
+    plain = t.plain
+    if not t.spans:
+        yield plain, _style(t.style)
+        return
+    cuts = sorted({0, len(plain), *(s.start for s in t.spans), *(s.end for s in t.spans)})
+    for a, b in zip(cuts, cuts[1:]):
+        if a >= b or a >= len(plain):
+            continue
+        style = _style(t.style)
+        for span in t.spans:
+            if span.start <= a and b <= span.end:
+                style = style + _style(span.style)
+        yield plain[a:b], style
+
+
+def _style(style) -> Style:
+    if isinstance(style, Style):
+        return style
+    return Style.parse(style) if style else Style()
 
 
 def _sig(cells: Cells) -> tuple:
@@ -164,32 +188,25 @@ class JobList(ScrollView, can_focus=True):
         self.refresh()
 
     # ---- rendering -------------------------------------------------------
-    def _line(self, cells: Cells, width: int) -> Text:
+    @staticmethod
+    def _fit(value, width: int, right: bool = False, ellipsis: bool = True) -> list[Segment]:
+        """A cell as segments exactly `width` cells wide (cropped with … or padded)."""
+        t = _text(value)
+        if t.cell_len > width:
+            t.truncate(width, overflow='ellipsis' if ellipsis else 'crop')
+        pad = Segment(' ' * (width - t.cell_len))
+        segs = [Segment(span_text, style) for span_text, style in _styled_runs(t)]
+        return ([pad] + segs) if right else (segs + [pad])
+
+    def _strip(self, cells: Cells, base: Style, width: int) -> Strip:
+        # Built from segments directly: going through Rich's console renderer cost ~1.5 ms a row.
         wp, wi = self._widths
         tw = self.TIME_WIDTH
         ws = max(width - wp - wi - tw - 4, 1)  # one space of padding left, and between columns
-        line = Text(' ')
-        for value, w, right in ((cells[0], wp, False), (cells[1], wi, True), (cells[2], ws, False)):
-            t = _text(value)
-            t.truncate(w, overflow='ellipsis', pad=False)
-            if right:
-                line.append(' ' * (w - t.cell_len))
-                line.append_text(t)
-            else:
-                line.append_text(t)
-                line.append(' ' * (w - t.cell_len))
-            line.append(' ')
-        t = _text(cells[3])
-        t.truncate(tw, overflow='crop', pad=False)
-        line.append(' ' * (tw - t.cell_len))
-        line.append_text(t)
-        return line
-
-    def _strip(self, cells: Cells, base: Style, width: int) -> Strip:
-        line = self._line(cells, width)
-        line.truncate(width, pad=True)
-        segments = list(line.render(self.app.console))
-        return Strip(segments).apply_style(base).extend_cell_length(width, base).crop(0, width)
+        sp = Segment(' ')
+        segs = [sp, *self._fit(cells[0], wp), sp, *self._fit(cells[1], wi, right=True), sp,
+                *self._fit(cells[2], ws), sp, *self._fit(cells[3], tw, right=True, ellipsis=False)]
+        return Strip(segs).apply_style(base).extend_cell_length(width, base).crop(0, width)
 
     def render_line(self, y: int) -> Strip:
         width = self.size.width

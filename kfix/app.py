@@ -10,6 +10,7 @@ import time
 from collections import deque
 from functools import partial
 
+from rich.markdown import Markdown as RichMarkdown
 from rich.text import Text
 from textual import events, on
 from textual.app import App, ComposeResult
@@ -17,11 +18,9 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import (
-    Footer,
     Header,
     Input,
     Label,
-    Markdown,
     RichLog,
     Static,
     TabbedContent,
@@ -135,6 +134,7 @@ class KfixApp(App):
     #commit-source { color: $text-muted; }
     #commit-msg { width: 1fr; }
     .pane-text { padding: 0 1; }
+    #keys { dock: bottom; height: 1; background: $panel; color: $text-muted; padding: 0 1; }
     """
     BINDINGS = [
         Binding('a', 'add', 'Add'),
@@ -172,6 +172,8 @@ class KfixApp(App):
         # removed crashed Textual.
         self._bindings_sig: tuple | None = None
         self._detail_cache: dict[str, object] = {}
+        self._load_timer = None
+        self._log_shown: str | None = None  # the job whose log the Log tab shows
 
     # ---- layout ------------------------------------------------------
     def compose(self) -> ComposeResult:
@@ -181,7 +183,7 @@ class KfixApp(App):
             with TabbedContent(id='detail', initial='tab-diff'):
                 with TabPane('Issue', id='tab-issue'):
                     with VerticalScroll():
-                        yield Markdown(id='issue-md')
+                        yield Static(id='issue-md', classes='pane-text')
                 with TabPane('Diff', id='tab-diff'):
                     with VerticalScroll(id='diff-scroll'):
                         yield Static(id='diff-view', classes='pane-text')
@@ -196,7 +198,8 @@ class KfixApp(App):
                         yield Static(id='error-view', classes='pane-text')
                 with TabPane('Log', id='tab-log'):
                     yield RichLog(id='log-view', max_lines=5000, wrap=False, markup=False, highlight=False)
-        yield Footer()
+        # Not Textual's Footer: that rebuilds a widget per key on every binding change (tens of ms).
+        yield Static(id='keys')
 
     def on_mount(self) -> None:
         self.jobs = jobs.load_all(self.cfg.jobs_dir)
@@ -234,11 +237,16 @@ class KfixApp(App):
                 self.refresh_detail(job)
 
     def _sync_bindings(self) -> None:
-        """refresh_bindings() rebuilds the whole Footer: only do it when a key's availability changed."""
-        sig = (self.selected, tuple(self.check_action(b.action, ()) for b in self.BINDINGS))
-        if sig != self._bindings_sig:
-            self._bindings_sig = sig
-            self.refresh_bindings()
+        """Update the key bar when a key's availability changed (keys themselves obey check_action)."""
+        shown = tuple(b for b in self.BINDINGS if b.show and self.check_action(b.action, ()))
+        if shown != self._bindings_sig:
+            self._bindings_sig = shown
+            bar = Text()
+            for b in shown:
+                bar.append(f' {b.key.split(",")[0]} ', style='bold reverse')
+                bar.append(f' {b.description}  ')
+            for keys in self.query('#keys').results(Static):
+                keys.update(bar)
 
     async def on_event(self, event: events.Event) -> None:
         try:
@@ -261,7 +269,7 @@ class KfixApp(App):
         buf = self.logs.setdefault(job.problem, deque(maxlen=5000))
         stamped = f'{time.strftime("%H:%M:%S")} {line}'
         buf.append(stamped)
-        if job.problem == self.selected:
+        if job.problem == self._log_shown:
             self.query_one('#log-view', RichLog).write(stamped)
 
     def job_failed(self, job: Job) -> None:
@@ -344,19 +352,37 @@ class KfixApp(App):
             self.select(key)
 
     def select(self, problem: str) -> None:
+        """Move the selection at once; load the job's panes a moment later (behind a spinner), so
+        moving through the list never waits for them and holding an arrow key skips the jobs in between."""
         self.selected = problem
         for job_list in self.query('#jobs').results(JobList):  # absent while the app shuts down
             job_list.move_to(problem)
+        self._sync_bindings()
+        for detail in self.query('#detail').results(TabbedContent):
+            detail.loading = True
+        if self._load_timer is not None:
+            self._load_timer.stop()
+        self._load_timer = self.set_timer(0.06, partial(self._load_selected, problem))
+
+    LOG_REPLAY = 1000  # lines of a job's log shown on selecting it (the full log is in the logs dir)
+
+    def _load_selected(self, problem: str) -> None:
+        if problem != self.selected or problem not in self.jobs:
+            return
         job = self.jobs[problem]
         log = self.query_one('#log-view', RichLog)
         log.clear()
         log.write(f'problem dir: {self.pipeline.dir(job)}')
         log.write(f'logs:        {self.cfg.logs_dir / problem}')
         log.write(f'state:       {job.path(self.cfg.jobs_dir)}')
-        for line in self.logs.get(problem, []):
+        lines = list(self.logs.get(problem, ()))
+        if len(lines) > self.LOG_REPLAY:
+            log.write(f'… {len(lines) - self.LOG_REPLAY} earlier lines: see the logs dir')
+        for line in lines[-self.LOG_REPLAY:]:
             log.write(line)
+        self._log_shown = problem
         self.refresh_detail(job, stage_changed=True)
-        self._sync_bindings()
+        self.query_one('#detail', TabbedContent).loading = False
 
     @property
     def job(self) -> Job | None:
@@ -376,7 +402,7 @@ class KfixApp(App):
             md += (issue.get('body') or '*(no body)*')
         else:
             md += '*(no GitHub issue — added by problem id)*'
-        self._update_if_changed('#issue-md', (job.problem, md), lambda w: w.update(md))
+        self._update_if_changed('#issue-md', (job.problem, md), lambda w: w.update(RichMarkdown(md)))
         tests = self._tests_text(job)
         self._update_if_changed('#tests-view', (job.problem, tests.plain, tuple(map(str, tests.spans))),
                                 lambda w: w.update(tests))
@@ -390,8 +416,13 @@ class KfixApp(App):
             err.append('no error', style='dim')
         self._update_if_changed('#error-view', (job.problem, err.plain), lambda w: w.update(err))
         if (self.pipeline.dir(job) / '.git').is_dir():
+            if job.problem in self.diffs:  # show the last diff now; the worker updates it if it changed
+                self._render_diff(job, self.diffs[job.problem])
+            elif self._detail_cache.get('#diff-view', (None,))[0] != job.problem:
+                self.query_one('#diff-scroll').loading = True
             self.run_worker(partial(self._refresh_diff, job), group=f'diff-{job.problem}', exclusive=True)
         else:
+            self.query_one('#diff-scroll').loading = False
             self._update_if_changed('#diff-view', (job.problem, 'not cloned'),
                                     lambda w: w.update(Text('(not cloned yet)', style='dim')))
         if stage_changed:
@@ -418,6 +449,7 @@ class KfixApp(App):
         if job.problem != self.selected:
             return
         self._render_diff(job, info)
+        self.query_one('#diff-scroll').loading = False
 
     def _render_diff(self, job: Job, info: DiffInfo) -> None:
         self._update_if_changed('#diff-view', (job.problem, info.digest, self.focus_mode),
