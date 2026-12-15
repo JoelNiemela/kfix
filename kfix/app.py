@@ -11,13 +11,12 @@ from collections import deque
 from functools import partial
 
 from rich.text import Text
-from textual import on
+from textual import events, on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import (
-    DataTable,
     Footer,
     Header,
     Input,
@@ -34,6 +33,7 @@ from .config import Config
 from . import github
 from .github import parse_add_input
 from .jobs import Job
+from .joblist import JobList
 from .pipeline import DiffInfo, Pipeline
 from .verify import VerifyResult
 
@@ -166,12 +166,18 @@ class KfixApp(App):
         self.focus_mode = True
         self.tick = 0
         self.pipeline = Pipeline(cfg, _AppHooks(self))
+        # Caches so a job update only touches what changed. Rebuilding the Footer (refresh_bindings) or
+        # re-parsing the Markdown costs tens of milliseconds each, and with dozens of jobs reporting
+        # status that starved the event loop: a laggy UI, and clicks on Footer keys that had just been
+        # removed crashed Textual.
+        self._bindings_sig: tuple | None = None
+        self._detail_cache: dict[str, object] = {}
 
     # ---- layout ------------------------------------------------------
     def compose(self) -> ComposeResult:
         yield Header()
         with Horizontal():
-            yield DataTable(id='jobs', cursor_type='row', zebra_stripes=True)
+            yield JobList(id='jobs')
             with TabbedContent(id='detail', initial='tab-diff'):
                 with TabPane('Issue', id='tab-issue'):
                     with VerticalScroll():
@@ -193,11 +199,6 @@ class KfixApp(App):
         yield Footer()
 
     def on_mount(self) -> None:
-        table = self.query_one('#jobs', DataTable)
-        table.add_column('problem', key='problem')
-        table.add_column('#', key='issue')
-        table.add_column('stage', key='stage')
-        table.add_column('time', key='time')
         self.jobs = jobs.load_all(self.cfg.jobs_dir)
         for job in self.jobs.values():
             if job.stage in jobs.RUNNING:  # kfix was restarted mid-stage
@@ -232,13 +233,29 @@ class KfixApp(App):
             if job.problem == self.selected:
                 self.refresh_detail(job)
 
+    def _sync_bindings(self) -> None:
+        """refresh_bindings() rebuilds the whole Footer: only do it when a key's availability changed."""
+        sig = (self.selected, tuple(self.check_action(b.action, ()) for b in self.BINDINGS))
+        if sig != self._bindings_sig:
+            self._bindings_sig = sig
+            self.refresh_bindings()
+
+    async def on_event(self, event: events.Event) -> None:
+        try:
+            await super().on_event(event)
+        except AttributeError:
+            # Textual bug: a mouse-down on a widget removed in the same frame (parent is None) raises
+            # in Screen._forward_event and takes the whole app down. Drop that click instead.
+            if not isinstance(event, events.MouseEvent):
+                raise
+
     # ---- hooks for the pipeline ----------------------------------------
     def job_changed(self, job: Job) -> None:
         job.save(self.cfg.jobs_dir)
         self.refresh_table()
         if job.problem == self.selected:
             self.refresh_detail(job, stage_changed=True)
-        self.refresh_bindings()
+        self._sync_bindings()
 
     def job_log(self, job: Job, line: str) -> None:
         buf = self.logs.setdefault(job.problem, deque(maxlen=5000))
@@ -266,10 +283,10 @@ class KfixApp(App):
                 await self.pipeline._fail(job, job.stage, f'internal error: {e}\n{traceback.format_exc()}')
             finally:
                 self.busy.discard(job.problem)
-                self.refresh_bindings()
+                self._sync_bindings()
 
         self.run_worker(wrapper, group=job.problem, exclusive=False)
-        self.refresh_bindings()
+        self._sync_bindings()
 
     def _row(self, job: Job) -> tuple:
         style = STAGE_STYLE.get(job.stage, '')
@@ -294,23 +311,8 @@ class KfixApp(App):
         )
 
     def refresh_table(self) -> None:
-        table = self.query_one('#jobs', DataTable)
         ordered = sorted(self.jobs.values(), key=lambda j: j.created)
-        current_keys = [rk.value for rk in table.rows]
-        if current_keys == [j.problem for j in ordered]:
-            for job in ordered:  # same rows: update in place (no flicker, cursor kept)
-                for col, value in zip(('problem', 'issue', 'stage', 'time'), self._row(job)):
-                    table.update_cell(job.problem, col, value)
-            return
-        cursor_key = self.selected
-        table.clear()
-        for job in ordered:
-            table.add_row(*self._row(job), key=job.problem)
-        if cursor_key in self.jobs:
-            try:
-                table.move_cursor(row=table.get_row_index(cursor_key))
-            except Exception:  # noqa: BLE001
-                pass
+        self.query_one('#jobs', JobList).set_rows([(job.problem, self._row(job)) for job in ordered])
 
     def _on_tick(self) -> None:
         self.tick += 1
@@ -331,14 +333,20 @@ class KfixApp(App):
             if job.stage == jobs.NEW:
                 self._spawn(job, self.pipeline.start(job))
 
-    @on(DataTable.RowHighlighted, '#jobs')
-    def _row_highlighted(self, event: DataTable.RowHighlighted) -> None:
-        key = event.row_key.value if event.row_key else None
+    @on(JobList.Highlighted, '#jobs')
+    def _row_highlighted(self, event: JobList.Highlighted) -> None:
+        key = event.key
+        if not event.job_list.is_attached:  # a late message while the app shuts down
+            return
+        if key != event.job_list.cursor_key:  # stale: the cursor has moved on since it was posted
+            return
         if key and key != self.selected:
             self.select(key)
 
     def select(self, problem: str) -> None:
         self.selected = problem
+        for job_list in self.query('#jobs').results(JobList):  # absent while the app shuts down
+            job_list.move_to(problem)
         job = self.jobs[problem]
         log = self.query_one('#log-view', RichLog)
         log.clear()
@@ -348,7 +356,7 @@ class KfixApp(App):
         for line in self.logs.get(problem, []):
             log.write(line)
         self.refresh_detail(job, stage_changed=True)
-        self.refresh_bindings()
+        self._sync_bindings()
 
     @property
     def job(self) -> Job | None:
@@ -368,8 +376,10 @@ class KfixApp(App):
             md += (issue.get('body') or '*(no body)*')
         else:
             md += '*(no GitHub issue — added by problem id)*'
-        self.query_one('#issue-md', Markdown).update(md)
-        self.query_one('#tests-view', Static).update(self._tests_text(job))
+        self._update_if_changed('#issue-md', (job.problem, md), lambda w: w.update(md))
+        tests = self._tests_text(job)
+        self._update_if_changed('#tests-view', (job.problem, tests.plain, tuple(map(str, tests.spans))),
+                                lambda w: w.update(tests))
         err = Text()
         if job.error:
             err.append(f'failed at {job.failed_stage}\n\n', style='bold red')
@@ -378,11 +388,12 @@ class KfixApp(App):
             err.append(f'error log: {self.cfg.error_log}\n', style='dim')
         else:
             err.append('no error', style='dim')
-        self.query_one('#error-view', Static).update(err)
+        self._update_if_changed('#error-view', (job.problem, err.plain), lambda w: w.update(err))
         if (self.pipeline.dir(job) / '.git').is_dir():
             self.run_worker(partial(self._refresh_diff, job), group=f'diff-{job.problem}', exclusive=True)
         else:
-            self.query_one('#diff-view', Static).update(Text('(not cloned yet)', style='dim'))
+            self._update_if_changed('#diff-view', (job.problem, 'not cloned'),
+                                    lambda w: w.update(Text('(not cloned yet)', style='dim')))
         if stage_changed:
             tabs = self.query_one('#detail', TabbedContent)
             if job.stage == jobs.FAILED:
@@ -394,6 +405,11 @@ class KfixApp(App):
             elif job.stage in (jobs.TESTING,):
                 tabs.active = 'tab-log'
 
+    def _update_if_changed(self, selector: str, key, update) -> None:
+        if self._detail_cache.get(selector) != key:
+            self._detail_cache[selector] = key
+            update(self.query_one(selector))
+
     async def _refresh_diff(self, job: Job) -> None:
         # Shielded: if a newer refresh cancels this worker, the git commands still finish (and release
         # the index lock) instead of being orphaned mid-run.
@@ -404,7 +420,18 @@ class KfixApp(App):
         self._render_diff(job, info)
 
     def _render_diff(self, job: Job, info: DiffInfo) -> None:
-        view = self.query_one('#diff-view', Static)
+        self._update_if_changed('#diff-view', (job.problem, info.digest, self.focus_mode),
+                                lambda view: self._render_diff_view(view, info))
+        msg, source = commitmsg.choose(job.commit_msg_user, info.files, job.claude_result,
+                                       job.issue['title'] if job.issue else None, job.problem)
+        inp = self.query_one('#commit-msg', Input)
+        if not inp.has_focus and inp.value != msg:
+            inp.value = msg
+        if job.stack_commit:
+            source += ', new commit on top of the fix'
+        self._update_if_changed('#commit-source', source, lambda w: w.update(f'msg ({source}): '))
+
+    def _render_diff_view(self, view: Static, info: DiffInfo) -> None:
         if not info.text.strip():
             view.update(Text('(no changes)', style='dim'))
         else:
@@ -413,14 +440,6 @@ class KfixApp(App):
                         f'{st["added"]} added, {st["removed"]} removed line(s) · focus {"on" if self.focus_mode else "off"} (z)\n\n',
                         style='dim')
             view.update(head + chardiff.render_rich(info.files, self.focus_mode, self.cfg.focus_context))
-        msg, source = commitmsg.choose(job.commit_msg_user, info.files, job.claude_result,
-                                       job.issue['title'] if job.issue else None, job.problem)
-        inp = self.query_one('#commit-msg', Input)
-        if not inp.has_focus:
-            inp.value = msg
-        if job.stack_commit:
-            source += ', new commit on top of the fix'
-        self.query_one('#commit-source', Label).update(f'msg ({source}): ')
 
     def _tests_text(self, job: Job) -> Text:
         t = Text()
@@ -555,7 +574,7 @@ class KfixApp(App):
                 self.notify(f'{job.problem}: no changes', severity='warning')
         finally:
             self.busy.discard(job.problem)
-            self.refresh_bindings()
+            self._sync_bindings()
 
     async def action_claude_interactive(self) -> None:
         if job := self._need_job():
@@ -591,7 +610,7 @@ class KfixApp(App):
             job.commit_msg_user = event.value.strip() or None
             job.save(self.cfg.jobs_dir)
             self._refresh_label_after_edit(job)
-        self.query_one('#jobs', DataTable).focus()
+        self.query_one('#jobs', JobList).focus()
 
     def _refresh_label_after_edit(self, job: Job) -> None:
         if info := self.diffs.get(job.problem):
@@ -599,7 +618,7 @@ class KfixApp(App):
 
     def on_key(self, event) -> None:
         if event.key == 'escape' and self.query_one('#commit-msg', Input).has_focus:
-            self.query_one('#jobs', DataTable).focus()
+            self.query_one('#jobs', JobList).focus()
             event.stop()
 
     async def action_approve(self) -> None:
@@ -725,7 +744,7 @@ class KfixApp(App):
             self.refresh_table()
             if self.selected:
                 self.select(self.selected)
-            self.refresh_bindings()
+            self._sync_bindings()
 
         if job.stage in jobs.FINISHED:
             done(True)
