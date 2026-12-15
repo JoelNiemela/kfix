@@ -40,8 +40,6 @@ class Config:
     review: bool = True  # semantic review of the commits by a second model, part of the test gate
     review_model: str | None = 'sonnet'
     review_concurrency: int = 3
-    search_model: str | None = 'sonnet'  # `s` / `kfix search`: finds draft issues
-    search_max_drafts: int = 20
 
     @property
     def jobs_dir(self) -> Path:

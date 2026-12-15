@@ -2,8 +2,6 @@
 
   kfix                      start the TUI
   kfix add 349 355 xorsist  queue issues (number/URL) or problem ids; "kfix add 349 diffrun" = issue + problem id
-  kfix search "punctuation issues on open.kattis.com"
-                            find issues; each becomes a DRAFT job (filed only if you accept it in the TUI)
   kfix list                 list jobs
   kfix doctor               check toolchains needed for a zero-error verifyproblem
   kfix drop <problem>       forget a job (the clone is kept)
@@ -48,28 +46,6 @@ def cmd_add(cfg, targets: list[str]) -> int:
     return rc
 
 
-def cmd_search(cfg, request: str) -> int:
-    from .pipeline import Pipeline
-
-    class _Quiet:
-        def changed(self, job): pass
-        def log(self, job, line): pass
-        def failed(self, job): pass
-        def attention(self, job, message): pass
-
-    def show(line: str) -> None:
-        if line.startswith(('draft:', 'skipped')):
-            print(line, flush=True)
-
-    try:
-        made = asyncio.run(Pipeline(cfg, _Quiet()).search(request, on_line=show))
-    except KeyboardInterrupt:
-        print('search stopped; the drafts found so far are kept', file=sys.stderr)
-        return 130
-    print(f'{len(made)} draft(s). Nothing is filed: review them in `kfix` (y files one after you confirm, d rejects).')
-    return 0
-
-
 def cmd_list(cfg) -> int:
     all_jobs = sorted(jobs.load_all(cfg.jobs_dir).values(), key=lambda j: j.created)
     if not all_jobs:
@@ -96,8 +72,6 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest='cmd')
     a = sub.add_parser('add', help='queue issues / problems')
     a.add_argument('targets', nargs='+')
-    se = sub.add_parser('search', help='find issues and add them as draft jobs (nothing is filed)')
-    se.add_argument('request', nargs='+')
     sub.add_parser('list', help='list jobs')
     sub.add_parser('doctor', help='check toolchains and tools')
     d = sub.add_parser('drop', help='forget a job')
@@ -106,8 +80,6 @@ def main(argv: list[str] | None = None) -> int:
     cfg = config.load()
     if args.cmd == 'add':
         return cmd_add(cfg, args.targets)
-    if args.cmd == 'search':
-        return cmd_search(cfg, ' '.join(args.request))
     if args.cmd == 'list':
         return cmd_list(cfg)
     if args.cmd == 'drop':
