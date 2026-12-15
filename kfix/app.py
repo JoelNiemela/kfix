@@ -464,14 +464,26 @@ class KfixApp(App):
         self._update_if_changed('#commit-source', source, lambda w: w.update(f'msg ({source}): '))
 
     def _render_diff_view(self, view: Static, info: DiffInfo) -> None:
-        if not info.text.strip():
-            view.update(Text('(no changes)', style='dim'))
-        else:
-            st = chardiff.stats(info.files)
-            head = Text(f'vs {info.base[:10]} · {st["files"]} file(s), {st["changed"]} changed, '
+        def section(part: DiffInfo, title: str) -> Text:
+            st = chardiff.stats(part.files)
+            head = Text(f'{title} · {st["files"]} file(s), {st["changed"]} changed, '
                         f'{st["added"]} added, {st["removed"]} removed line(s) · focus {"on" if self.focus_mode else "off"} (z)\n\n',
                         style='dim')
-            view.update(head + chardiff.render_rich(info.files, self.focus_mode, self.cfg.focus_context))
+            return head + chardiff.render_rich(part.files, self.focus_mode, self.cfg.focus_context)
+
+        committed = info.committed if info.committed and info.committed.text.strip() else None
+        if committed is None:
+            if not info.text.strip():
+                view.update(Text('(no changes)', style='dim'))
+            else:
+                view.update(section(info, f'vs {info.base[:10]}'))
+            return
+        # A new commit will be stacked on the earlier fix commit: show both, newest first.
+        out = Text('NEW COMMIT (not committed yet)\n', style='bold yellow')
+        out += section(info, 'vs HEAD') if info.text.strip() else Text('(no changes yet)\n', style='dim')
+        out += Text('\n\nEARLIER COMMIT(S) OF THIS FIX\n', style='bold')
+        out += section(committed, f'{committed.base[:10]}..HEAD')
+        view.update(out)
 
     def _tests_text(self, job: Job) -> Text:
         t = Text()

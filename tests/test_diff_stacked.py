@@ -1,0 +1,52 @@
+"""The Diff tab keeps the earlier fix commit visible while a new commit is stacked on top of it."""
+import asyncio
+import subprocess
+
+from kfix import config, pipeline
+from kfix.jobs import Job
+
+
+def git(d, *args):
+    return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', *args], cwd=d, check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+class Hooks:
+    def changed(self, job): pass
+    def log(self, job, line): pass
+    def failed(self, job): pass
+    def attention(self, job, message): pass
+
+
+def make(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, 'STATE_DIR', tmp_path / 'state')
+    cfg = config.Config(no_push=True, error_log=tmp_path / 'e.log', problems_dir=tmp_path,
+                        lessons_file=tmp_path / 'lessons.md')
+    d = tmp_path / 'prob'
+    d.mkdir()
+    git(d, 'init', '-q')
+    (d / 'statement.tex').write_text('teh cat\n')
+    (d / 'sol.py').write_text('print "x"\n')
+    git(d, 'add', '-A')
+    git(d, 'commit', '-q', '-m', 'base')
+    base = git(d, 'rev-parse', 'HEAD')
+    (d / 'statement.tex').write_text('the cat\n')
+    git(d, 'commit', '-qam', 'fix')
+    job = Job(problem='prob', base_sha=base, commit_sha=git(d, 'rev-parse', 'HEAD'))
+    return pipeline.Pipeline(cfg, Hooks()), job, d
+
+
+def test_stacked_commit_shows_earlier_commit_too(tmp_path, monkeypatch):
+    p, job, d = make(tmp_path, monkeypatch)
+    job.stack_commit = True
+    (d / 'sol.py').write_text('print("x")\n')  # the test-fix attempt, not committed yet
+    info = asyncio.run(p.diff(job))
+    assert 'sol.py' in info.text and 'statement.tex' not in info.text  # next commit: only the new change
+    assert info.committed is not None
+    assert 'statement.tex' in info.committed.text and 'sol.py' not in info.committed.text
+
+
+def test_single_commit_has_no_separate_part(tmp_path, monkeypatch):
+    p, job, d = make(tmp_path, monkeypatch)
+    info = asyncio.run(p.diff(job))
+    assert 'statement.tex' in info.text and info.committed is None

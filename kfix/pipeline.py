@@ -78,11 +78,15 @@ class Hooks(Protocol):
 
 
 class DiffInfo:
-    def __init__(self, text: str, files: list[chardiff.FileDiff], base: str):
+    """`text`/`files`: the changes the next commit would hold. `committed`: when that commit will be stacked
+    on an earlier fix commit, that earlier part (base..HEAD), so the whole fix stays visible."""
+
+    def __init__(self, text: str, files: list[chardiff.FileDiff], base: str, committed: DiffInfo | None = None):
         self.text = text
         self.files = files
         self.base = base
-        self.digest = hashlib.sha1(text.encode()).hexdigest()
+        self.committed = committed
+        self.digest = hashlib.sha1((text + '\0' + (committed.text if committed else '')).encode()).hexdigest()
 
 
 class Pipeline:
@@ -392,7 +396,12 @@ class Pipeline:
         if job.commit_sha and job.base_sha and not job.stack_commit and await self._head(job) == job.commit_sha:
             base = job.base_sha  # show the whole fix: our commit, also after it has been pushed (job done)
         r = await runner.capture(['git', '--no-optional-locks', 'diff', '--no-color', '--no-ext-diff', '-U2', base], cwd=d)
-        return DiffInfo(r.output, chardiff.parse_unified(r.output), base)
+        committed = None
+        if job.stack_commit and job.base_sha and base == 'HEAD' and await self._head(job) != job.base_sha:
+            c = await runner.capture(['git', '--no-optional-locks', 'diff', '--no-color', '--no-ext-diff', '-U2',
+                                      job.base_sha, 'HEAD'], cwd=d)
+            committed = DiffInfo(c.output, chardiff.parse_unified(c.output), job.base_sha)
+        return DiffInfo(r.output, chardiff.parse_unified(r.output), base, committed)
 
     async def approve(self, job: Job, message: str) -> None:
         """review → commit → test → push → done"""
