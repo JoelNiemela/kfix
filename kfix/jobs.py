@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 # Stages
+SEARCHING = 'searching'  # a search job (kind 'search') is running
 DRAFT = 'draft'        # a draft issue found by a search: not filed; y files it (after confirming) and starts
 NEW = 'new'            # added, issue not resolved / not cloned yet
 CLONING = 'cloning'
@@ -22,14 +23,15 @@ DONE = 'done'
 FAILED = 'failed'
 ABANDONED = 'abandoned'
 
-RUNNING = {CLONING, CLAUDE, COMMITTING, TESTING, PUSHING}
+RUNNING = {SEARCHING, CLONING, CLAUDE, COMMITTING, TESTING, PUSHING}
 WAITING_FOR_USER = {DRAFT, FIXING, REVIEW, FAILED}
 FINISHED = {DONE, ABANDONED}
 
 
 @dataclass
 class Job:
-    problem: str
+    problem: str                       # problem id, or search-<time> for a search job
+    kind: str = 'fix'                  # 'fix', or 'search': a search for draft issues
     target: str = ''                  # what was passed to `kfix add`
     issue: dict | None = None          # number, title, body, url, labels, repo
     issue_ref: tuple | None = None     # (repo, number) before the issue is fetched
@@ -51,6 +53,7 @@ class Job:
     test_fix_tried: bool = False       # Claude already had its one automatic attempt at the test errors
     stack_commit: bool = False         # the next approval adds a commit on top of commit_sha (no amend)
     review: dict | None = None         # semantic review of commit_sha: sha, verdict, text, error
+    search: dict | None = None         # search job: request, drafts (titles), result
     draft: dict | None = None          # draft issue: title, description, labels, request (search), url once filed
 
     # ---- persistence -------------------------------------------------
@@ -87,6 +90,8 @@ class Job:
             return f'#{self.issue_ref[1]}'
         if self.stage == DRAFT:
             return 'draft'
+        if self.kind == 'search':
+            return 'search'
         return ''
 
 

@@ -51,23 +51,26 @@ def cmd_add(cfg, targets: list[str]) -> int:
 def cmd_search(cfg, request: str) -> int:
     from .pipeline import Pipeline
 
-    class _Quiet:
-        def changed(self, job): pass
-        def log(self, job, line): pass
+    class _Print:
+        def changed(self, job): job.save(cfg.jobs_dir)
+        def log(self, job, line):
+            if line.startswith(('DRAFT ', 'skipped')):
+                print(line, flush=True)
         def failed(self, job): pass
         def attention(self, job, message): pass
 
-    def show(line: str) -> None:
-        if line.startswith(('draft:', 'skipped')):
-            print(line, flush=True)
-
+    pipeline = Pipeline(cfg, _Print())
+    job = pipeline.create_search(request)
+    print(f'search job {job.problem} (a running kfix shows it; its log: {cfg.logs_dir / job.problem})')
     try:
-        made = asyncio.run(Pipeline(cfg, _Quiet()).search(request, on_line=show))
+        made = asyncio.run(pipeline.run_search(job))
     except KeyboardInterrupt:
+        job.set_stage(jobs.DONE, f'{len(job.search["drafts"])} draft(s), stopped')
+        job.save(cfg.jobs_dir)
         print('search stopped; the drafts found so far are kept', file=sys.stderr)
         return 130
     print(f'{len(made)} draft(s). Nothing is filed: review them in `kfix` (y files one after you confirm, d rejects).')
-    return 0
+    return 0 if job.stage == jobs.DONE else 1
 
 
 def cmd_list(cfg) -> int:

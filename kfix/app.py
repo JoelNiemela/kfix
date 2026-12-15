@@ -40,7 +40,7 @@ from .verify import VerifyResult
 SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 
 STAGE_STYLE = {
-    jobs.DRAFT: 'magenta',
+    jobs.DRAFT: 'magenta', jobs.SEARCHING: 'magenta',
     jobs.NEW: 'yellow', jobs.CLONING: 'yellow', jobs.CLAUDE: 'yellow', jobs.COMMITTING: 'yellow',
     jobs.TESTING: 'yellow', jobs.PUSHING: 'yellow', jobs.FIXING: 'bold cyan', jobs.REVIEW: 'bold cyan',
     jobs.FAILED: 'bold red', jobs.DONE: 'green', jobs.ABANDONED: 'dim',
@@ -124,6 +124,9 @@ class _AppHooks:
 
     def attention(self, job: Job, message: str) -> None:
         self.app.job_attention(job, message)
+
+    def draft(self, job: Job) -> None:
+        self.app.draft_found(job)
 
 
 class KfixApp(App):
@@ -324,7 +327,20 @@ class KfixApp(App):
     def _scan_new_jobs(self) -> None:
         for p in self.cfg.jobs_dir.glob('*.json'):
             name = p.stem
-            if name in self.jobs and not (self.jobs[name].stage in jobs.FINISHED and name not in self.busy):
+            known = self.jobs.get(name)
+            if known and known.kind == 'search' and name not in self.busy:
+                # run by `kfix search` in another shell: follow its progress
+                try:
+                    fresh = Job.load(p)
+                except Exception:  # noqa: BLE001
+                    continue
+                if (fresh.stage, fresh.status) != (known.stage, known.status):
+                    self.jobs[name] = fresh
+                    self.refresh_table()
+                    if name == self.selected:
+                        self.refresh_detail(fresh)
+                continue
+            if known and not (known.stage in jobs.FINISHED and name not in self.busy):
                 continue
             try:
                 job = Job.load(p)
@@ -364,7 +380,15 @@ class KfixApp(App):
     def refresh_detail(self, job: Job, stage_changed: bool = False) -> None:
         issue = job.issue
         md = f'# {job.problem}\n\n'
-        if job.stage == jobs.DRAFT and job.draft:
+        if job.kind == 'search' and job.search:
+            found = job.search.get('drafts') or []
+            md += (f'**Search** for draft issues: *{job.search["request"]}*\n\n'
+                   f'model {self.cfg.search_model or "default"} · output in the Log tab · '
+                   f'{"`i` stops it" if self.pipeline.search_running(job) else "`R` runs it again (when failed)"}\n\n'
+                   f'### Drafts found ({len(found)})\n\n' + ''.join(f'- {t}\n' for t in found))
+            if job.search.get('result'):
+                md += f'\n---\n\n{job.search["result"]}\n'
+        elif job.stage == jobs.DRAFT and job.draft:
             d = job.draft
             md += ('**DRAFT — not filed.** `y` files it to '
                    f'{self.cfg.issue_repo} (after you confirm) and starts working on it · `e` edit · `d` reject\n\n'
@@ -403,7 +427,7 @@ class KfixApp(App):
                 tabs.active = 'tab-issue'
             elif job.stage == jobs.REVIEW:
                 tabs.active = 'tab-diff'
-            elif job.stage in (jobs.TESTING,):
+            elif job.stage in (jobs.TESTING, jobs.SEARCHING):
                 tabs.active = 'tab-log'
 
     async def _refresh_diff(self, job: Job) -> None:
@@ -480,7 +504,7 @@ class KfixApp(App):
         rules = {
             'claude': fixable and not busy,
             'claude_interactive': fixable and not busy,
-            'interrupt': self.pipeline.claude_running(job),
+            'interrupt': self.pipeline.claude_running(job) or self.pipeline.search_running(job),
             'edit': (fixable or job.stage == jobs.DRAFT) and not busy,
             'ready': job.stage in (jobs.FIXING, jobs.FAILED) and fixable and not busy,
             'approve': job.stage in (jobs.REVIEW, jobs.DRAFT) and not busy,
@@ -592,43 +616,24 @@ class KfixApp(App):
             done)
 
     def action_search(self) -> None:
-        if self.pipeline.searching:
-            def stop(yes: bool | None) -> None:
-                if yes:
-                    self.run_worker(self.pipeline.stop_search(), exclusive=False)
-            self.push_screen(ConfirmModal('A search is running. Stop it? (The drafts it found so far are kept.)'), stop)
-            return
-
         def done(value: str | None) -> None:
             if value and value.strip():
-                self.run_worker(partial(self._search, value.strip()), exclusive=False)
+                job = self.pipeline.create_search(value.strip())
+                self.jobs[job.problem] = job
+                self.refresh_table()
+                self.select(job.problem)
+                self._spawn(job, self.pipeline.run_search(job))
 
         self.push_screen(InputModal(
             f'Search for issues; each finding becomes a DRAFT job (nothing is filed until you accept it). '
-            f'Model {self.cfg.search_model or "default"}, at most {self.cfg.search_max_drafts} drafts.',
+            f'Model {self.cfg.search_model or "default"}, at most {self.cfg.search_max_drafts} drafts. '
+            f'The search is a job of its own: i stops it.',
             'e.g. punctuation issues in statements on open.kattis.com'), done)
 
-    async def _search(self, request: str) -> None:
-        base = self.sub_title
-        count = 0
-
-        def on_draft(job: Job) -> None:
-            nonlocal count
-            count += 1
-            self.jobs[job.problem] = job
-            self.refresh_table()
-            self.sub_title = f'searching… {count} draft(s) — s to stop'
-            self.notify(job.draft['title'], title='new draft', timeout=6)
-
-        self.sub_title = 'searching… — s to stop'
-        self.notify(f'searching: {request}\nlog: {self.cfg.logs_dir / "_search"}', title='kfix search', timeout=8)
-        try:
-            made = await self.pipeline.search(request, on_draft=on_draft)
-            self.notify(f'search finished: {len(made)} draft(s)', title='kfix search', timeout=10)
-        except Exception as e:  # noqa: BLE001
-            self.notify(f'search failed: {e}', title='kfix search', severity='error', timeout=15)
-        finally:
-            self.sub_title = base
+    def draft_found(self, job: Job) -> None:
+        self.jobs[job.problem] = job
+        self.refresh_table()
+        self.notify(job.draft['title'], title='new draft', timeout=6)
 
     async def _edit_draft(self, job: Job) -> None:
         path = self.cfg.jobs_dir.parent / 'drafts' / f'{job.problem}.txt'
@@ -766,6 +771,12 @@ class KfixApp(App):
 
     def action_interrupt(self) -> None:
         job = self._need_job()
+        if job and self.pipeline.search_running(job):
+            def stop(yes: bool | None) -> None:
+                if yes:
+                    self.run_worker(self.pipeline.stop_search(job), exclusive=False)
+            self.push_screen(ConfirmModal(f'Stop the search "{job.target}"? The drafts it found so far are kept.'), stop)
+            return
         if not job or not self.pipeline.claude_running(job):
             return
 

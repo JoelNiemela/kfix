@@ -95,7 +95,8 @@ class Pipeline:
         self.test_slots = Slots(cfg.test_concurrency)
         self._test_ticket = itertools.count()
         self.review_sem = asyncio.Semaphore(cfg.review_concurrency)
-        self._search_proc: asyncio.subprocess.Process | None = None
+        self._search_procs: dict[str, asyncio.subprocess.Process] = {}
+        self._stopped_searches: set[str] = set()
         self._git_locks: dict[str, asyncio.Lock] = {}
         self._claude_procs: dict[str, asyncio.subprocess.Process] = {}
         self._interrupted: set[str] = set()
@@ -198,29 +199,40 @@ class Pipeline:
         return job
 
     # ---- draft issues ------------------------------------------------
-    @property
-    def searching(self) -> bool:
-        return self._search_proc is not None
+    def create_search(self, request: str) -> Job:
+        """A search is a job of its own (kind 'search'): its row shows progress, its Log tab the output."""
+        key = f'search-{time.strftime("%Y%m%d-%H%M%S")}'
+        n = 1
+        while (self.cfg.jobs_dir / f'{key}.json').exists():
+            n += 1
+            key = f'search-{time.strftime("%Y%m%d-%H%M%S")}-{n}'
+        job = Job(problem=key, kind='search', target=request, stage=jobs.SEARCHING, status='queued',
+                  search={'request': request, 'drafts': []})
+        job.save(self.cfg.jobs_dir)
+        return job
 
-    async def search(self, request: str, on_draft=None, on_line=None) -> list[Job]:
+    def search_running(self, job: Job) -> bool:
+        return job.problem in self._search_procs
+
+    async def run_search(self, job: Job) -> list[Job]:
         """Headless Claude searches for issues; each verified finding becomes a job in the DRAFT stage as soon
-        as Claude reports it. Files nothing on GitHub (see accept_draft)."""
-        if self._search_proc is not None:
-            raise RuntimeError('a search is already running')
+        as Claude reports it (hooks.draft). Files nothing on GitHub (see accept_draft)."""
+        log = self._log(job)
+        request = job.search['request']
+        job.search['drafts'] = []
+        self._set(job, jobs.SEARCHING, 'starting')
         existing = jobs.load_all(self.cfg.jobs_dir)
         try:
             open_issues = await github.open_issues(self.cfg.issue_repo)
-        except Exception:  # noqa: BLE001 — still search; exact-title duplicates are then not caught here
+        except Exception as e:  # noqa: BLE001 — still search; exact-title duplicates are then not caught here
+            log(f'could not list open issues ({e}); searching anyway')
             open_issues = []
         open_titles = {i['title'] for i in open_issues}
-        busy = sorted(p for p, j in existing.items() if j.stage not in jobs.FINISHED)
+        busy = sorted(p for p, j in existing.items() if j.stage not in jobs.FINISHED and j.kind != 'search')
         prompt = drafts.build_prompt(request, self.cfg.search_max_drafts, sorted(open_titles), busy)
         made: list[Job] = []
         seen: set[str] = set()
-        lf = self.cfg.logs_dir / '_search'
-        lf.mkdir(parents=True, exist_ok=True)
-        log_file = lf / f'{time.strftime("%Y%m%d-%H%M%S")}.log'
-        say = on_line or (lambda line: None)
+        on_draft = getattr(self.hooks, 'draft', None)
 
         def take(text: str) -> None:
             for d in drafts.parse(text):
@@ -228,53 +240,71 @@ class Pipeline:
                     continue
                 seen.add(d['title'])
                 if d['title'] in open_titles:
-                    say(f'skipped (already filed): {d["title"]}')
+                    log(f'skipped (already filed): {d["title"]}')
                     continue
                 current = jobs.load_all(self.cfg.jobs_dir).get(d['problem'])
                 if current and current.stage not in jobs.FINISHED:
-                    say(f'skipped ({d["problem"]} already has a job, stage {current.stage}): {d["title"]}')
+                    log(f'skipped ({d["problem"]} already has a job, stage {current.stage}): {d["title"]}')
                     continue
-                job = Job(problem=d['problem'], target=f'draft: {request}', stage=jobs.DRAFT,
-                          draft={**d, 'request': request})
-                job.save(self.cfg.jobs_dir)
-                made.append(job)
-                say(f'draft: {d["title"]}')
+                draft = Job(problem=d['problem'], target=f'draft: {request}', stage=jobs.DRAFT,
+                            draft={**d, 'request': request, 'search': job.problem})
+                draft.save(self.cfg.jobs_dir)
+                made.append(draft)
+                job.search['drafts'].append(d['title'])
+                log(f'DRAFT {d["title"]}')
+                self._status(job, f'{len(made)} draft(s)')
                 if on_draft:
-                    on_draft(job)
+                    on_draft(draft)
 
         def line(raw: str) -> None:
             try:
                 ev = json.loads(raw)
             except json.JSONDecodeError:
+                log(raw)
                 return
             text, facts = claude.describe_event(ev)
             if text:
                 for t in text.splitlines():
-                    say(t)
+                    log(t)
             if ev.get('type') == 'assistant':
                 for block in ev.get('message', {}).get('content', []):
                     if block.get('type') == 'text':
                         take(block.get('text', ''))
             elif ev.get('type') == 'result':
                 take(ev.get('result') or '')
+                job.search['result'] = ev.get('result')
 
         def started(proc) -> None:
-            self._search_proc = proc
+            self._search_procs[job.problem] = proc
+            self._status(job, 'searching')
 
         try:
-            await runner.run(drafts.cmd(prompt, self.cfg.search_model), cwd=self.cfg.problems_dir,
-                             log_file=log_file, on_line=line, on_start=started)
+            res = await runner.run(drafts.cmd(prompt, self.cfg.search_model), cwd=self.cfg.problems_dir,
+                                   log_file=self.log_file(job, 'search'), on_line=line, on_start=started)
         except asyncio.CancelledError:
-            if self._search_proc is not None:
-                await runner.terminate_group(self._search_proc)
+            if proc := self._search_procs.get(job.problem):
+                await runner.terminate_group(proc)
             raise
         finally:
-            self._search_proc = None
+            self._search_procs.pop(job.problem, None)
+        stopped = job.problem in self._stopped_searches
+        self._stopped_searches.discard(job.problem)
+        summary = f'{len(made)} draft(s)'
+        if stopped:
+            self._set(job, jobs.DONE, f'{summary}, stopped')
+        elif res.returncode != 0:
+            await self._fail(job, jobs.SEARCHING, f'the search exited {res.returncode} after {summary}:\n'
+                                                  f'{(job.search.get("result") or res.output[-2000:])}')
+        else:
+            self._set(job, jobs.DONE, summary)
+        self.hooks.attention(job, f'search finished: {summary}' + (' (stopped)' if stopped else ''))
         return made
 
-    async def stop_search(self) -> None:
-        if self._search_proc is not None:
-            await runner.terminate_group(self._search_proc)
+    async def stop_search(self, job: Job) -> None:
+        if proc := self._search_procs.get(job.problem):
+            self._stopped_searches.add(job.problem)
+            self._log(job)('stopping the search (at your request); the drafts found so far are kept')
+            await runner.terminate_group(proc)
 
     def update_draft(self, job: Job, text: str) -> None:
         """Replace the draft's title/description/labels with an edited version (drafts.to_text format)."""
@@ -822,6 +852,9 @@ class Pipeline:
         self._set(job, jobs.FIXING, 'changes discarded')
 
     async def retry(self, job: Job) -> None:
+        if job.kind == 'search':
+            await self.run_search(job)
+            return
         stage = job.failed_stage
         if stage in (jobs.NEW, jobs.CLONING, None):
             await self.start(job)

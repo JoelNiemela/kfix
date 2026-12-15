@@ -92,7 +92,16 @@ def fake_claude(monkeypatch, lines, seen_cmds):
     monkeypatch.setattr(runner, 'run', run)
 
 
-def test_search_creates_drafts_only(env, monkeypatch):
+class DraftHooks(Hooks):
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg, self.drafts, self.lines = cfg, [], []
+    def changed(self, job): job.save(self.cfg.jobs_dir)
+    def log(self, job, line): self.lines.append(line)
+    def draft(self, job): self.drafts.append(job)
+
+
+def test_search_job_creates_drafts_only(env, monkeypatch):
     cfg, filed = env
     Job(problem='busy', stage=jobs.FIXING).save(cfg.jobs_dir)
     Job(problem='finished', stage=jobs.DONE).save(cfg.jobs_dir)
@@ -100,17 +109,62 @@ def test_search_creates_drafts_only(env, monkeypatch):
     fake_claude(monkeypatch, [draft_line('aa'), draft_line('old', title='old: typo "a" should be "b"'),
                               draft_line('busy'), draft_line('finished'), draft_line('bb'), draft_line('cc'),
                               draft_line('dd')], cmds)
-    live = []
-    pl = pipeline.Pipeline(cfg, Hooks())
-    made = asyncio.run(pl.search('typos please', on_draft=live.append))
-    assert [j.problem for j in made] == ['aa', 'finished', 'bb'] == [j.problem for j in live]  # max 3
+    hooks = DraftHooks(cfg)
+    pl = pipeline.Pipeline(cfg, hooks)
+    search = pl.create_search('typos please')
+    assert search.kind == 'search' and search.stage == jobs.SEARCHING and search.problem.startswith('search-')
+    made = asyncio.run(pl.run_search(search))
+    assert [j.problem for j in made] == ['aa', 'finished', 'bb'] == [j.problem for j in hooks.drafts]  # max 3
     assert filed == []                                                       # nothing filed by a search
     on_disk = jobs.load_all(cfg.jobs_dir)
-    assert on_disk['aa'].stage == jobs.DRAFT and on_disk['aa'].draft['request'] == 'typos please'
+    assert on_disk['aa'].stage == jobs.DRAFT and on_disk['aa'].draft['search'] == search.problem
     assert on_disk['busy'].stage == jobs.FIXING and 'cc' not in on_disk
+    assert search.stage == jobs.DONE and search.status == '3 draft(s)' and len(search.search['drafts']) == 3
+    assert on_disk[search.problem].stage == jobs.DONE
+    assert any(line.startswith('skipped (already filed)') for line in hooks.lines)
     prompt = cmds[0][cmds[0].index('-p') + 1]
     assert 'typos please' in prompt and 'old: typo "a" should be "b"' in prompt and 'busy' in prompt
-    assert not pl.searching
+    assert search.problem not in prompt.split('Skip these problems')[1].split('\n')[0]  # a search isn't a problem
+    assert not pl.search_running(search)
+
+
+def test_stopping_a_search_keeps_its_drafts(env, monkeypatch):
+    cfg, filed = env
+    pl = pipeline.Pipeline(cfg, DraftHooks(cfg))
+    search = pl.create_search('anything')
+
+    async def go():
+        task = asyncio.create_task(pl.run_search(search))
+        while not pl.search_running(search):
+            await asyncio.sleep(0.01)
+        await pl.stop_search(search)
+        return await task
+
+    async def run(cmd, **kw):
+        proc = await asyncio.create_subprocess_exec('sleep', '30', start_new_session=True)
+        kw['on_start'](proc)
+        kw['on_line'](json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': draft_line('aa')}]}}))
+        rc = await proc.wait()
+        return SimpleNamespace(ok=False, returncode=rc, output='')
+    monkeypatch.setattr(runner, 'run', run)
+    made = asyncio.run(go())
+    assert [j.problem for j in made] == ['aa'] and search.stage == jobs.DONE and 'stopped' in search.status
+
+
+def test_failed_search_is_retried(env, monkeypatch):
+    cfg, filed = env
+    calls = []
+
+    async def run(cmd, **kw):
+        calls.append(cmd)
+        return SimpleNamespace(ok=False, returncode=1 if len(calls) == 1 else 0, output='boom')
+    monkeypatch.setattr(runner, 'run', run)
+    pl = pipeline.Pipeline(cfg, DraftHooks(cfg))
+    search = pl.create_search('x')
+    asyncio.run(pl.run_search(search))
+    assert search.stage == jobs.FAILED and search.failed_stage == jobs.SEARCHING
+    asyncio.run(pl.retry(search))
+    assert search.stage == jobs.DONE and len(calls) == 2
 
 
 def test_accept_files_once_then_starts_claude(env, monkeypatch):
@@ -169,4 +223,42 @@ def test_tui_files_only_after_confirmation(env, monkeypatch):
             await pilot.press('y')
             await pilot.pause(0.2)
             assert accepted == ['aa']
+    asyncio.run(go())
+
+
+def test_tui_search_is_a_job_that_i_stops(env, monkeypatch):
+    cfg, filed = env
+    from kfix.app import ConfirmModal, InputModal, KfixApp
+
+    async def run(cmd, **kw):
+        proc = await asyncio.create_subprocess_exec('sleep', '30', start_new_session=True)
+        kw['on_start'](proc)
+        kw['on_line'](json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': draft_line('aa')}]}}))
+        rc = await proc.wait()
+        return SimpleNamespace(ok=False, returncode=rc, output='')
+    monkeypatch.setattr(runner, 'run', run)
+
+    async def go():
+        app = KfixApp(cfg)
+        async with app.run_test() as pilot:
+            await pilot.press('s')
+            await pilot.pause()
+            assert isinstance(app.screen, InputModal)
+            await pilot.press(*'commas')
+            await pilot.press('enter')
+            for _ in range(50):
+                await pilot.pause(0.05)
+                if 'aa' in app.jobs:
+                    break
+            search = app.job
+            assert search.kind == 'search' and search.stage == jobs.SEARCHING and app.jobs['aa'].stage == jobs.DRAFT
+            await pilot.press('i')
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmModal) and 'commas' in app.screen._text
+            await pilot.press('y')
+            for _ in range(50):
+                await pilot.pause(0.05)
+                if search.stage == jobs.DONE:
+                    break
+            assert search.stage == jobs.DONE and 'stopped' in search.status and filed == []
     asyncio.run(go())
