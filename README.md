@@ -138,6 +138,18 @@ kfix reads GitHub issues (`gh issue view` / `gh issue list`). Its only write is 
 `ready for reinstall` to the issue after a real push (not in a dry run; `pushed_label` in the config, empty to turn off).
 It never comments on or closes issues.
 
+## Issue-list scripts
+
+Two standalone scripts for the issue lists (the [issue-list format](bin/kpp-file) is described by
+`kpp-file --help-format`); they don't use kfix itself. `~/problems/kpp-file` and `~/problems/kpp-search`
+are symlinks to them.
+
+- `bin/kpp-search "<what to look for>" -o list.txt`: Claude (Sonnet) checks the statements on open.kattis.com,
+  20 per call (`--batch`), several calls at a time (`-j`), and writes the findings as an issue list. Open
+  issues are skipped. Read-only; rerun the same command (same `-o`) to resume. `--help` for the rest.
+- `bin/kpp-file list.txt`: files one issue per entry to kattis-problems/issue-tracker, after asking
+  (`-n` for a dry run).
+
 ## Tests
 
 ```sh

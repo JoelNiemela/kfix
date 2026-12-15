@@ -1,0 +1,548 @@
+#!/usr/bin/env python3
+"""kpp-file: file Kattis problem issues to kattis-problems/issue-tracker.
+
+Reads one or more files in the standard issue-list format and opens one
+GitHub issue per entry, using the tracker's issue-form layout. Nothing is
+filed until you confirm (or pass --yes); use --dry-run to see exactly what
+would be filed.
+
+Input format
+------------
+
+    [HIGH: obvious, a little broken]
+
+    acomplexproblem: extra word "a simply a set" → "simply a set"
+    Problem statement: "A complexity class is a simply a set of problems; ..."
+
+    =========
+
+    agameinthepark: 3 issues
+    - missing word "take stroll" → "take a stroll"
+      Problem statement: "As you take stroll through the park, ..."
+    - missing figure
+      "The old man shows you a 4×n grid ...", but no grid follows.
+    - [LOW] grammar "consists" → "consist"
+      Input section: "The next four lines consists of n integers each, ..."
+
+* `[PRIORITY: ...]` lines start a section (EXTRA HIGH, HIGH, MEDIUM, LOW).
+  Priorities are only used for --priority filtering; they are not filed.
+* Entries are separated by a line of `=` (3 or more) or by a section header.
+* An entry starts with `<problemid>: <title>`. The rest is the description.
+* `- ` lines at column 0 are sub-issues; their description lines must be
+  indented. A leading `[LOW]`/`[MEDIUM]`/... tag on a sub-issue is dropped.
+* If the title is `N issues`, a title is generated from the sub-issue titles
+  (e.g. `greece: typo "trough", grammar "the Greek" and 3 more`). Any other
+  title is used as is.
+
+Each issue's title is `<problemid>: <title>`. The body is the description,
+escaped so GitHub shows it literally: LaTeX like `$x\\text{~ km/h}$` is not
+rendered as math, `<tt>` is not HTML, and `@user`/`#123` do not ping anyone
+or link other issues.
+
+Duplicates
+----------
+Before filing, all issues in the tracker are fetched.
+* An issue with the same title (open or closed) means the entry was already
+  filed: it is skipped. This makes re-running after a partial run safe.
+* An open issue for the same problem that shares a label with the new one
+  (or any open issue for it in Matistjati/kattis-problem-issues) may be a
+  duplicate: you are asked about each one. With --yes they are skipped.
+* Open issues for the same problem with other labels (weak data, say) are
+  only listed.
+--force files everything regardless.
+
+Requires an authenticated `gh` (GitHub CLI).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+
+DEFAULT_REPO = "kattis-problems/issue-tracker"
+# Older tracker, still checked for open duplicates.
+OLD_REPOS = ["Matistjati/kattis-problem-issues"]
+DEFAULT_LABELS = ["statement"]
+PRIORITIES = ["EXTRA HIGH", "HIGH", "MEDIUM", "LOW"]
+MAX_GENERATED_TITLE = 100  # soft limit for generated titles
+MAX_TITLE = 256  # GitHub's hard limit
+
+SECTION_RE = re.compile(r"^\[(EXTRA HIGH|HIGH|MEDIUM|LOW)\b[^\]]*\]\s*$")
+SEPARATOR_RE = re.compile(r"^={3,}\s*$")
+HEADER_RE = re.compile(r"^([a-z0-9][a-z0-9._-]*):\s+(\S.*)$")
+COUNT_RE = re.compile(r"^(\d+) issues?$")
+TAG_RE = re.compile(r"^\[(EXTRA HIGH|HIGH|MEDIUM|LOW)\]\s*")
+
+
+class GhError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------
+# Parsing
+
+
+@dataclass
+class SubIssue:
+    title: str
+    lineno: int
+    tag: str | None = None
+    lines: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Entry:
+    problem: str
+    header: str  # text after "<problemid>: "
+    priority: str | None
+    source: str  # "file:line"
+    intro: list[str] = field(default_factory=list)
+    subs: list[SubIssue] = field(default_factory=list)
+
+    @property
+    def count_header(self) -> bool:
+        return bool(COUNT_RE.match(self.header)) and bool(self.subs)
+
+    @property
+    def title(self) -> str:
+        if self.count_header:
+            return f"{self.problem}: {generated_title(self.subs)}"
+        return f"{self.problem}: {self.header}"
+
+
+def parse(text: str, filename: str) -> tuple[list[Entry], list[str], list[str]]:
+    """Parse an issue list. Returns (entries, errors, warnings)."""
+    entries: list[Entry] = []
+    errors: list[str] = []
+    warnings: list[str] = []
+    priority: str | None = None
+    block: list[tuple[int, str]] = []
+
+    def flush(block_priority: str | None) -> None:
+        lines = list(block)
+        block.clear()
+        while lines and not lines[0][1].strip():
+            lines.pop(0)
+        while lines and not lines[-1][1].strip():
+            lines.pop()
+        if not lines:
+            return
+        lineno, first = lines[0]
+        where = f"{filename}:{lineno}"
+        m = HEADER_RE.match(first)
+        if not m:
+            errors.append(f"{where}: expected '<problemid>: <title>', got {first!r}")
+            return
+        entry = Entry(problem=m[1], header=m[2].strip(), priority=block_priority, source=where)
+        for ln, line in lines[1:]:
+            if line.startswith("- "):
+                title = line[2:].strip()
+                tag = TAG_RE.match(title)
+                sub = SubIssue(title=title[tag.end():] if tag else title, lineno=ln,
+                               tag=tag[1] if tag else None)
+                if not sub.title:
+                    errors.append(f"{filename}:{ln}: empty sub-issue title")
+                entry.subs.append(sub)
+            elif entry.subs:
+                if not line.strip():
+                    entry.subs[-1].lines.append("")
+                elif line[0] in " \t":
+                    entry.subs[-1].lines.append(line.strip())
+                else:
+                    errors.append(
+                        f"{filename}:{ln}: unindented line after a '- ' sub-issue "
+                        f"(indent it, or add a ========= separator if a new entry starts here)")
+            else:
+                entry.intro.append(line.strip())
+        for sub in entry.subs:
+            while sub.lines and not sub.lines[-1]:
+                sub.lines.pop()
+        m = COUNT_RE.match(entry.header)
+        if m and not entry.subs:
+            errors.append(f"{where}: says '{entry.header}' but has no '- ' sub-issues")
+        elif m and int(m[1]) != len(entry.subs):
+            warnings.append(f"{where}: {entry.problem} says {m[1]} issues but lists {len(entry.subs)}")
+        if len(entry.title) > MAX_TITLE:
+            errors.append(f"{where}: title is {len(entry.title)} characters, GitHub allows {MAX_TITLE}")
+        entries.append(entry)
+
+    for lineno, line in enumerate(text.splitlines(), 1):
+        line = line.rstrip()
+        m = SECTION_RE.match(line)
+        if m:
+            flush(priority)
+            priority = m[1]
+        elif SEPARATOR_RE.match(line):
+            flush(priority)
+        else:
+            block.append((lineno, line))
+    flush(priority)
+    return entries, errors, warnings
+
+
+def generated_title(subs: list[SubIssue]) -> str:
+    """Title from sub-issue titles: 'a, b and N more', within MAX_GENERATED_TITLE."""
+    def shorten(t: str) -> str:
+        # 'typo "trough" → "through"' -> 'typo "trough"'
+        t = re.sub(r'\s*(?:→|->|should be)\s*(?:"[^"]*"|“[^”]*”)', "", t)
+        t = re.sub(r"\s*\((?:\d+|two|three|four|five) places\)$", "", t)
+        return t.strip()
+
+    parts = [shorten(s.title) for s in subs]
+    for k in range(len(parts), 0, -1):
+        shown = parts[:k]
+        rest = len(parts) - k
+        if rest:
+            text = ", ".join(shown) + f" and {rest} more"
+        elif k > 1:
+            text = ", ".join(shown[:-1]) + " and " + shown[-1]
+        else:
+            text = shown[0]
+        if len(text) <= MAX_GENERATED_TITLE or k == 1:
+            return text
+    raise AssertionError("unreachable")
+
+
+# --------------------------------------------------------------------------
+# Markdown body
+
+URL_RE = re.compile(r"https?://[^\s<>\"]*[^\s<>\".,;:!?)\]'’”]")
+BACKSLASH_CHARS = set("\\`*_[]<>&~|")
+
+
+def md_escape(line: str) -> str:
+    """Escape one line of plain text so GitHub renders it literally."""
+    out: list[str] = []
+    pos = 0
+    for m in URL_RE.finditer(line):
+        out.append(_escape_text(line[pos:m.start()], at_line_start=pos == 0))
+        out.append(m[0])
+        pos = m.end()
+    out.append(_escape_text(line[pos:], at_line_start=pos == 0))
+    return "".join(out)
+
+
+def _escape_text(s: str, at_line_start: bool) -> str:
+    out: list[str] = []
+    ordered_marker = re.match(r"\d{1,9}(?=[.)](\s|$))", s) if at_line_start else None
+    for i, c in enumerate(s):
+        nxt = s[i + 1] if i + 1 < len(s) else ""
+        if c == "$":
+            # GitHub detects $...$ math after backslash escapes are processed,
+            # so \$ is not enough; a <span> splits the text node.
+            out.append("<span>$</span>")
+        elif c == "#" and (nxt.isdigit() or (i == 0 and at_line_start)):
+            out.append("<span>#</span>")  # issue reference or heading
+        elif c == "@" and nxt.isascii() and nxt.isalnum():
+            out.append("<span>@</span>")  # @mention
+        elif c == ":" and re.match(r":[a-z0-9_+-]+:", s[i:]):
+            out.append("<span>:</span>")  # :emoji:
+        elif c == "-" and s[max(0, i - 2):i] == "GH" and nxt.isdigit():
+            out.append("<span>-</span>")  # GH-123 issue reference
+        elif c in BACKSLASH_CHARS:
+            out.append("\\" + c)
+        elif i == 0 and at_line_start and c in ">-+=":
+            out.append("\\" + c)  # blockquote, list, setext heading
+        elif ordered_marker and i == ordered_marker.end():
+            out.append("\\" + c)  # "1." / "1)" ordered list
+        else:
+            out.append(c)
+    return "".join(out)
+
+
+def _paragraphs(lines: list[str], indent: str = "") -> list[str]:
+    """Plain-text lines -> markdown lines. GitHub renders single newlines as
+    line breaks in issues, so line structure is kept."""
+    out = []
+    for line in lines:
+        out.append(indent + md_escape(line) if line else "")
+    return out
+
+
+def make_body(entry: Entry, will_fix: bool) -> str:
+    top = ([] if entry.count_header else [entry.header]) + entry.intro
+    md = _paragraphs(top)
+    if md and entry.subs:
+        md.append("")
+    for sub in entry.subs:
+        md.append("- " + md_escape(sub.title))
+        md += _paragraphs(sub.lines, indent="  ")
+    box = "x" if will_fix else " "
+    return (
+        "### What's wrong?\n\n"
+        + "\n".join(md).strip("\n")
+        + "\n\n### Fixing it\n\n"
+        + f"- [{box}] I'm willing to implement the fix myself\n"
+    )
+
+
+# --------------------------------------------------------------------------
+# GitHub
+
+
+def gh(*args: str, stdin: str | None = None) -> str:
+    env = dict(os.environ, GH_PROMPT_DISABLED="1", NO_COLOR="1")
+    try:
+        r = subprocess.run(["gh", *args], input=stdin, capture_output=True, text=True, env=env,
+                           check=False)
+    except FileNotFoundError:
+        raise GhError("gh (GitHub CLI) not found") from None
+    if r.returncode != 0:
+        raise GhError(f"gh {' '.join(args[:2])} failed: {r.stderr.strip() or r.stdout.strip()}")
+    return r.stdout
+
+
+def fetch_issues(repo: str) -> list[dict]:
+    out = gh("issue", "list", "-R", repo, "--state", "all", "--limit", "100000",
+             "--json", "number,title,state,labels")
+    issues = json.loads(out)
+    for i in issues:
+        i["labels"] = {label["name"] for label in i["labels"]}
+    return issues
+
+
+def fetch_labels(repo: str) -> set[str]:
+    out = gh("label", "list", "-R", repo, "--limit", "1000", "--json", "name")
+    return {label["name"] for label in json.loads(out)}
+
+
+def title_problems(title: str) -> set[str]:
+    """Problem ids named before the first ':' of a tracker title, e.g.
+    'turnering / dpopopvarmning.turnering: duplicate' -> both ids."""
+    head = title.split(":", 1)[0] if ":" in title else ""
+    return set(re.findall(r"[a-z0-9][a-z0-9._-]*", head))
+
+
+@dataclass
+class Existing:
+    filed: str | None = None  # same title exists: always skipped
+    possible: list[str] = field(default_factory=list)  # open, same problem, shared label
+    related: list[str] = field(default_factory=list)  # open, same problem, other labels
+
+
+def check_existing(entry: Entry, repo: str, labels: list[str],
+                   issues: dict[str, list[dict]]) -> Existing:
+    found = Existing()
+    for i in issues.get(repo, []):
+        if i["title"].strip() == entry.title:
+            found.filed = f"already filed as #{i['number']} ({i['state'].lower()})"
+            return found
+    for r, lst in issues.items():
+        for i in lst:
+            if i["state"] != "OPEN":
+                continue
+            if r == repo:
+                hit = entry.problem in title_problems(i["title"])
+            else:  # old tracker titles are free-form
+                hit = re.search(rf"(?<![\w.-]){re.escape(entry.problem)}(?![\w-])", i["title"])
+            if not hit:
+                continue
+            ref = f"#{i['number']}" if r == repo else f"{r}#{i['number']}"
+            desc = f"{ref} {i['title']} [{', '.join(sorted(i['labels'])) or 'no labels'}]"
+            # A different label (weak data vs statement, say) is a different issue.
+            # The old tracker uses other labels, so treat its issues as possible duplicates.
+            if r != repo or i["labels"] & set(labels):
+                found.possible.append(desc)
+            else:
+                found.related.append(desc)
+    return found
+
+
+# --------------------------------------------------------------------------
+# Main
+
+
+def have_tty() -> bool:
+    try:
+        with open("/dev/tty"):
+            return True
+    except OSError:
+        return False
+
+
+def confirm(question: str) -> bool:
+    # Separate handles: a tty is not seekable, so open(..., "r+") fails.
+    with open("/dev/tty", "w") as out, open("/dev/tty") as inp:
+        out.write(question)
+        out.flush()
+        return inp.readline().strip().lower() in ("y", "yes")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="kpp-file",
+        description="File issues from a Kattis issue list to " + DEFAULT_REPO + ".",
+        epilog="Run with --help-format for the input format.",
+    )
+    ap.add_argument("files", nargs="*", metavar="FILE", help="issue list(s); '-' for stdin")
+    ap.add_argument("-n", "--dry-run", action="store_true",
+                    help="print the issues that would be filed, with full bodies, and exit")
+    ap.add_argument("-y", "--yes", action="store_true", help="file without asking for confirmation")
+    ap.add_argument("-p", "--priority", action="append", type=str.upper, metavar="LEVEL",
+                    choices=PRIORITIES + ["EXTRA-HIGH"],
+                    help="only file entries in sections of this priority (repeatable): "
+                         "extra-high, high, medium, low")
+    ap.add_argument("-o", "--only", action="append", metavar="PROBLEM",
+                    help="only file entries for these problem ids (repeatable or comma-separated)")
+    ap.add_argument("-l", "--label", action="append", metavar="LABEL",
+                    help="label for the issues (repeatable; default: statement)")
+    ap.add_argument("--will-fix", action="store_true",
+                    help="tick \"I'm willing to implement the fix myself\"")
+    ap.add_argument("--force", action="store_true",
+                    help="file even if a matching issue already exists")
+    ap.add_argument("--delay", type=float, default=3.0, metavar="SECONDS",
+                    help="pause between created issues, to stay clear of GitHub's "
+                         "secondary rate limits (default: 3)")
+    ap.add_argument("--repo", default=DEFAULT_REPO, help=f"target repository (default: {DEFAULT_REPO})")
+    ap.add_argument("--help-format", action="store_true", help="describe the input format and exit")
+    args = ap.parse_args(argv)
+    sys.stdout.reconfigure(line_buffering=True)  # keep stdout/stderr in order when piped
+
+    if args.help_format:
+        print(__doc__)
+        return 0
+    if not args.files:
+        ap.error("no input files")
+
+    # Parse everything first; refuse to file anything if any file is malformed.
+    entries: list[Entry] = []
+    errors: list[str] = []
+    for path in args.files:
+        try:
+            if path == "-":
+                text = sys.stdin.read()
+            else:
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+        except OSError as e:
+            errors.append(f"{path}: {e.strerror}")
+            continue
+        e, err, warn = parse(text, "<stdin>" if path == "-" else path)
+        entries += e
+        errors += err
+        for w in warn:
+            print(f"warning: {w}", file=sys.stderr)
+    seen: dict[str, str] = {}
+    for e in entries:
+        if e.problem in seen:
+            errors.append(f"{e.source}: second entry for {e.problem} (first at {seen[e.problem]}); "
+                          f"merge them, or file them in separate runs")
+        seen.setdefault(e.problem, e.source)
+    if errors:
+        for err in errors:
+            print(f"error: {err}", file=sys.stderr)
+        print("Nothing filed.", file=sys.stderr)
+        return 1
+
+    if args.priority:
+        wanted = {p.replace("-", " ") for p in args.priority}
+        entries = [e for e in entries if e.priority in wanted]
+    if args.only:
+        only = {p.strip() for arg in args.only for p in arg.split(",") if p.strip()}
+        missing = only - {e.problem for e in entries}
+        if missing:
+            print(f"error: not in the input{' (after --priority)' if args.priority else ''}: "
+                  f"{', '.join(sorted(missing))}", file=sys.stderr)
+            return 1
+        entries = [e for e in entries if e.problem in only]
+    if not entries:
+        print("No entries to file.", file=sys.stderr)
+        return 0
+
+    labels = args.label or DEFAULT_LABELS
+    try:
+        unknown = set(labels) - fetch_labels(args.repo)
+        if unknown:
+            print(f"error: {args.repo} has no label(s): {', '.join(sorted(unknown))}", file=sys.stderr)
+            return 1
+        repos = [args.repo] + (OLD_REPOS if args.repo == DEFAULT_REPO else [])
+        issues = {r: fetch_issues(r) for r in repos}
+    except GhError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+
+    # file / skip (same title already filed) / ask (open issue that may be a duplicate)
+    plan: list[tuple[Entry, str, list[str]]] = []
+    for e in entries:
+        c = check_existing(e, args.repo, labels, issues)
+        notes = ([c.filed] if c.filed else []) + [f"open: {d}" for d in c.possible] \
+            + [f"also open: {d}" for d in c.related]
+        if args.force or not (c.filed or c.possible):
+            action = "file"
+        else:
+            action = "skip" if c.filed else "ask"
+        plan.append((e, action, notes))
+    counts = {a: sum(1 for _, x, _ in plan if x == a) for a in ("file", "skip", "ask")}
+
+    if args.dry_run:
+        for e, action, notes in plan:
+            print("─" * 72)
+            print(f"{e.source}  [{e.priority or 'no priority'}]")
+            print(f"Title:  {e.title}")
+            print(f"Labels: {', '.join(labels)}")
+            print(f"Action: {action}{' (possible duplicate)' if action == 'ask' else ''}")
+            for note in notes:
+                print(f"        {note}")
+            print()
+            print(make_body(e, args.will_fix))
+        print("─" * 72)
+        print(f"Dry run: would file {counts['file']} issue(s) to {args.repo}, ask about "
+              f"{counts['ask']} possible duplicate(s), skip {counts['skip']}.")
+        return 0
+
+    for e, action, notes in plan:
+        print(f"{'dup?' if action == 'ask' else action}  {e.title}")
+        for note in notes:
+            print(f"        {note}")
+    print(f"\nLabels: {', '.join(labels)}")
+    if not args.yes and not have_tty():
+        print("No terminal to confirm on; pass --yes to file, or --dry-run to preview. "
+              "Nothing filed.", file=sys.stderr)
+        return 1
+    if counts["ask"] and args.yes:
+        print(f"Skipping {counts['ask']} possible duplicate(s); use --force to file them.")
+    elif counts["ask"]:
+        print("\nPossible duplicates (an open issue for the same problem shares a label):")
+        for i, (e, action, notes) in enumerate(plan):
+            if action == "ask":
+                yes = confirm(f"  {e.problem}: file anyway? [y/N] ")
+                plan[i] = (e, "file" if yes else "skip", notes)
+    to_file = [e for e, action, _ in plan if action == "file"]
+    if not to_file:
+        print("Nothing to file.")
+        return 0
+    if not args.yes and not confirm(f"File {len(to_file)} issue(s) to {args.repo}? [y/N] "):
+        print("Nothing filed.")
+        return 1
+
+    filed = 0
+    for n, e in enumerate(to_file):
+        if n:
+            time.sleep(args.delay)
+        cmd = ["issue", "create", "-R", args.repo, "--title", e.title, "--body-file", "-"]
+        for label in labels:
+            cmd += ["--label", label]
+        try:
+            url = gh(*cmd, stdin=make_body(e, args.will_fix)).strip().splitlines()[-1]
+        except GhError as err:
+            print(f"error: {e.problem}: {err}", file=sys.stderr)
+            print(f"Filed {filed} of {len(to_file)}. Re-running is safe: filed issues are "
+                  f"skipped by title.", file=sys.stderr)
+            return 1
+        filed += 1
+        print(f"filed {url}  {e.title}")
+    print(f"Filed {filed} issue(s).")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

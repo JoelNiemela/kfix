@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""kpp-search: search Kattis problem statements for issues with Claude, and write the findings as an
+issue list that kpp-file can file (after you have reviewed and edited it).
+
+    kpp-search "typos, grammar and punctuation errors" -o round3.txt
+    kpp-search --problems repos "LaTeX that renders wrong" -o latex.txt
+    kpp-search --problems "hello abc 2048" "doubled words" -o test.txt
+    kpp-search -n "anything"                 # how many problems/batches, without calling Claude
+
+kpp-search fetches the statements from open.kattis.com itself (at most 3 requests at a time) and gives
+them to Claude (`claude -p`, no tools) in batches. It only reads: it never writes to GitHub or anywhere
+except the output file and its progress file (<output>.progress.json). Interrupted or failed? Run the same
+command again: it resumes where it stopped (problems already checked are skipped). --restart starts over.
+
+Every open issue for a problem (in kattis-problems/issue-tracker and the older Matistjati/kattis-problem-issues), every entry of a --skip-file list, and the entries found so far are
+passed to Claude as "already reported" for that problem. kpp-file also skips exact-title duplicates.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import html
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+BASE = 'https://open.kattis.com'
+TRACKERS = ('kattis-problems/issue-tracker', 'Matistjati/kattis-problem-issues')
+ORG = 'kattis-problems'
+UA = {'User-Agent': 'kpp-search (Kattis problem maintenance)'}
+SECTIONS = {
+    'EXTRA HIGH': '[EXTRA HIGH: obvious, very broken]',
+    'HIGH': '[HIGH: obvious, a little broken]',
+    'MEDIUM': '[MEDIUM: non-obvious, very broken]',
+    'LOW': '[LOW: non-obvious, a little broken]',
+}
+CACHE = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'kpp-search'
+
+_http = threading.Semaphore(3)
+_children: set[subprocess.Popen] = set()
+_children_lock = threading.Lock()
+_stop = threading.Event()
+
+
+# ---- open.kattis.com ---------------------------------------------------------------------------------
+def get(url: str, retries: int = 1) -> str:
+    for attempt in range(retries + 1):
+        try:
+            with _http:
+                req = urllib.request.Request(url, headers=UA)
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    return r.read().decode('utf-8', errors='replace')
+        except Exception:  # noqa: BLE001
+            if attempt == retries:
+                raise
+            time.sleep(2)
+    raise AssertionError
+
+
+def all_problem_ids(max_age: float = 86400) -> list[str]:
+    """Every problem id on open.kattis.com (index pages 1..data-max-page), cached for a day."""
+    cache = CACHE / 'problem_ids.json'
+    if cache.is_file() and time.time() - cache.stat().st_mtime < max_age:
+        return json.loads(cache.read_text())
+    first = get(f'{BASE}/problems?page=1')
+    m = re.search(r'data-max-page="(\d+)"', first)
+    last = int(m.group(1)) if m else 1
+    with concurrent.futures.ThreadPoolExecutor(3) as ex:
+        pages = [first] + list(ex.map(lambda p: get(f'{BASE}/problems?page={p}'), range(2, last + 1)))
+    ids = sorted({i for page in pages for i in re.findall(r'href="/problems/([a-z0-9]+)"', page)})
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps(ids))
+    return ids
+
+
+_BLOCK = re.compile(r'</?(p|div|br|li|ul|ol|h[1-6]|tr|table|pre|section|figure|figcaption|blockquote)\b[^>]*>', re.I)
+
+
+def statement_text(page: str) -> tuple[str, str]:
+    """(title, text) of a problem page; math stays TeX source in \\( \\) / \\[ \\] / $ $."""
+    title = ''
+    if m := re.search(r'<h1[^>]*>(.*?)</h1>', page, re.S):
+        title = html.unescape(re.sub(r'<[^>]+>', '', m.group(1))).strip()
+    i = page.find('class="problembody"')
+    if i < 0:
+        return title, ''
+    body = page[page.find('>', i) + 1:]
+    for end in ('class="book-footer', '<footer'):
+        if (j := body.find(end)) > 0:
+            body = body[:j]
+            break
+    body = re.sub(r'<(script|style)\b.*?</\1>', '', body, flags=re.S | re.I)
+    body = re.sub(r'<img\b[^>]*>', ' [image] ', body, flags=re.I)
+    body = re.sub(r'</t[dh]>', ' | ', body, flags=re.I)
+    body = _BLOCK.sub('\n', body)
+    text = html.unescape(re.sub(r'<[^>]+>', '', body))
+    out: list[str] = []
+    for ln in (' '.join(x.split()) for x in text.splitlines()):
+        if ln or (out and out[-1]):
+            out.append(ln)
+    paragraphs = '\n'.join(out).strip().split('\n\n')
+    return title, '\n\n'.join(' '.join(p.split('\n')) for p in paragraphs)
+
+
+# ---- GitHub (read-only) ----------------------------------------------------------------------------------
+def gh_json(*args: str):
+    r = subprocess.run(['gh', *args], capture_output=True, text=True,
+                       env=dict(os.environ, GH_PROMPT_DISABLED='1', NO_COLOR='1'))
+    if r.returncode != 0:
+        raise RuntimeError(f'gh {" ".join(args[:2])} failed: {r.stderr.strip()}')
+    return json.loads(r.stdout)
+
+
+def title_problem(title: str) -> str | None:
+    m = re.match(r'^\s*`?([a-z0-9]+)`?\s*:', title or '')
+    return m.group(1) if m else None
+
+
+# ---- the issue list format ----------------------------------------------------------------------------
+def entries_in(path: Path) -> list[tuple[str, str]]:
+    """(problem, title line) of each entry of an issue-list file."""
+    found = []
+    for line in path.read_text().splitlines():
+        if (pid := title_problem(line)) and not line.startswith((' ', '-', '[')):
+            found.append((pid, line.strip()))
+    return found
+
+
+def render(entries: list[dict]) -> str:
+    parts = []
+    for key, header in SECTIONS.items():
+        group = sorted((e for e in entries if e['priority'] == key), key=lambda e: (e['problem'], e['title']))
+        if group:
+            parts.append(header + '\n\n' + '\n\n=========\n\n'.join(f'{e["title"]}\n{e["description"]}' for e in group))
+    return '\n\n'.join(parts) + ('\n' if parts else '')
+
+
+# ---- Claude ---------------------------------------------------------------------------------------------
+FORMAT = '''\
+- Title (the first line): `<problemid>: <short descriptive title>`. For one typo:
+  `<problemid>: typo "X" should be "Y"` (X and Y are only the wrong and the right word); a duplicate word:
+  `<problemid>: duplicate "the the" → "the"`; a missing word: `<problemid>: missing word "is door" → "is a door"`.
+- Description: for one finding, ONE line quoting the context from the statement in double quotes, wrapped
+  lines joined, with the section or language first if useful (`Input section: "..."`, `Icelandic statement: "..."`).
+- Several findings in one problem go in ONE entry, titled by its findings, most serious first, e.g.
+  `amazing: missing word "is door" → "is a door", extra word "a the" → "the"`; never a count like "2 issues".
+  Its description is one line `- <short title>` per finding, each followed by a line indented by two spaces
+  with the context. A finding less serious than the entry's priority gets a tag: `- [LOW] grammar "consists" → "consist"`.
+- Priority: obvious and a little broken = HIGH (most typos), obvious and very broken = EXTRA HIGH (e.g. a
+  missing or wrong bound, a statement that contradicts itself), non-obvious and very broken = MEDIUM,
+  non-obvious and a little broken = LOW (e.g. punctuation, LaTeX spacing).'''
+
+
+def batch_prompt(request: str, statements: list[dict]) -> str:
+    parts = []
+    for s in statements:
+        known = ''.join(f'\n  already reported: {t}' for t in s['known'])
+        lang = f' language="{s["lang"]}"' if s.get('lang') else ''
+        parts.append(f'<problem id="{s["problem"]}"{lang} title="{s["title"]}">{known}\n{s["text"]}\n</problem>')
+    return f'''You check Kattis problem statements for issues, for a human who files them. What to look for:
+
+<request>
+{request}
+</request>
+
+Below are {len(statements)} statements from open.kattis.com (a problem in several languages appears once
+per language; say which language in the description), converted from HTML to text: math is TeX source
+between \\( \\) or $ $, table cells are separated by |, images are [image]. Spacing and line breaks come from
+the conversion: they are not issues. Neither is anything in the sample input/output. Statements may be in
+other languages than English: judge them in their language.
+
+Rules:
+- Report only real, clear problems that the request asks for, quoting the text exactly. No matters of taste
+  or style, no British/American spelling differences, nothing you are unsure about. Precision matters far
+  more than recall: most statements have no issue, and reporting nothing is fine.
+- Skip what is listed as "already reported" for a problem.
+
+Entry format:
+{FORMAT}
+
+Answer with one line of JSON per entry and nothing else:
+ENTRY: {{"problem": "<problemid>", "title": "<problemid>: <title>", "description": "<lines joined with \\n>", "priority": "HIGH"}}
+
+{chr(10).join(chr(10) + p for p in parts)}
+'''
+
+
+def run_claude(prompt: str, model: str | None) -> dict:
+    cmd = ['claude', '-p', '--output-format', 'json',
+           '--disallowedTools', 'Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Task,Agent,Read,Glob,Grep']
+    if model:
+        cmd += ['--model', model]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    with _children_lock:
+        _children.add(proc)
+    try:
+        out, err = proc.communicate(prompt)
+    finally:
+        with _children_lock:
+            _children.discard(proc)
+    if _stop.is_set():
+        raise InterruptedError
+    if proc.returncode != 0:
+        raise RuntimeError(f'claude exited {proc.returncode}: {(err or out)[-500:]}')
+    data = json.loads(out)
+    if data.get('is_error'):
+        raise RuntimeError(f'claude: {str(data.get("result"))[:500]}')
+    return data
+
+
+def parse_entries(text: str, allowed: set[str]) -> list[dict]:
+    found = []
+    for line in (text or '').splitlines():
+        m = re.match(r'^\s*`*ENTRY:\s*(\{.*\})\s*`*\s*$', line)
+        if not m:
+            continue
+        try:
+            d = json.loads(m.group(1))
+        except json.JSONDecodeError:
+            continue
+        pid = str(d.get('problem', '')).strip()
+        title = ' '.join(str(d.get('title', '')).split())
+        desc = str(d.get('description', '')).strip('\n')
+        prio = str(d.get('priority', 'HIGH')).upper().strip()
+        if pid not in allowed or not title.startswith(f'{pid}:') or not desc.strip():
+            continue
+        found.append({'problem': pid, 'title': title, 'description': desc,
+                      'priority': prio if prio in SECTIONS else 'HIGH'})
+    return found
+
+
+# ---- main ---------------------------------------------------------------------------------------------
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog='kpp-search', description=__doc__.split('\n\n')[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split('\n\n', 1)[1])
+    ap.add_argument('request', nargs='+', help='what to look for')
+    ap.add_argument('-o', '--output', help='issue list to write (default: search-<date>-<time>.txt)')
+    ap.add_argument('--problems', default='all',
+                    help='"all" (every problem on open.kattis.com, default), "repos" (problems with a '
+                         f'{ORG} repo) or problem ids')
+    ap.add_argument('--languages', choices=('all', 'default'), default='all',
+                    help='check every language a statement has (default), or only the default page')
+    ap.add_argument('--model', default='sonnet', help='Claude model (default: sonnet)')
+    ap.add_argument('--batch', type=int, default=20, help='statements per Claude call (default 20)')
+    ap.add_argument('-j', '--jobs', type=int, default=3, help='Claude calls at a time (default 3)')
+    ap.add_argument('--limit', type=int, default=0, help='check at most this many (new) problems')
+    ap.add_argument('--skip-file', action='append', default=[], metavar='FILE',
+                    help='issue list whose entries count as already reported (repeatable)')
+    ap.add_argument('--restart', action='store_true', help='ignore the progress of an earlier run')
+    ap.add_argument('-n', '--dry-run', action='store_true', help='only say what would be checked')
+    args = ap.parse_args(argv)
+    request = ' '.join(args.request)
+    out = Path(args.output or f'search-{time.strftime("%Y%m%d-%H%M%S")}.txt')
+    prog_path = out.with_name(out.name + '.progress.json')
+
+    state = {'request': request, 'problems': args.problems, 'checked': [], 'entries': [], 'cost': 0.0}
+    if prog_path.exists() and not args.restart:
+        old = json.loads(prog_path.read_text())
+        if (old['request'], old['problems']) != (request, args.problems):
+            print(f'error: {prog_path} is from a different search ({old["request"]!r}, problems {old["problems"]!r}).\n'
+                  f'Use another -o, or --restart to overwrite it.', file=sys.stderr)
+            return 2
+        state = old
+        print(f'resuming: {len(state["checked"])} problems already checked, {len(state["entries"])} entries')
+    elif out.exists() and not args.restart:
+        print(f'error: {out} exists (and has no progress file). Use another -o or --restart.', file=sys.stderr)
+        return 2
+
+    if args.problems == 'all':
+        ids = all_problem_ids()
+    elif args.problems == 'repos':
+        ids = sorted(r['name'] for r in gh_json('repo', 'list', ORG, '--limit', '6000', '--json', 'name'))
+    else:
+        ids = sorted(set(args.problems.replace(',', ' ').split()))
+    checked = set(state['checked'])
+    todo = [p for p in ids if p not in checked]
+    if args.limit:
+        todo = todo[:args.limit]
+    batches = [todo[i:i + args.batch] for i in range(0, len(todo), args.batch)]
+    print(f'{len(ids)} problems, {len(checked)} checked before, {len(todo)} to check now: '
+          f'{len(batches)} Claude call(s) ({args.model}, {args.batch} statements each, {args.jobs} at a time)')
+    if args.dry_run:
+        return 0
+
+    known: dict[str, list[str]] = {}
+    for repo in TRACKERS:  # open issues only
+        for i in gh_json('issue', 'list', '-R', repo, '--state', 'open', '--limit', '5000', '--json', 'title'):
+            if pid := title_problem(i['title']):
+                known.setdefault(pid, []).append(i['title'])
+    for f in args.skip_file:
+        for pid, title in entries_in(Path(f)):
+            known.setdefault(pid, []).append(title)
+    for e in state['entries']:
+        known.setdefault(e['problem'], []).append(e['title'])
+
+    lock = threading.Lock()
+
+    def save() -> None:
+        tmp = prog_path.with_name(prog_path.name + '.tmp')
+        tmp.write_text(json.dumps(state, indent=1, ensure_ascii=False))
+        os.replace(tmp, prog_path)
+        out.write_text(render(state['entries']))
+
+    def one(n: int, batch: list[str]) -> None:
+        if _stop.is_set():
+            return
+        statements = []
+        for pid in batch:
+            try:
+                page = get(f'{BASE}/problems/{pid}')
+                langs = sorted(set(re.findall(rf'href="/problems/{pid}/([a-z]{{2,3}}(?:-[A-Za-z]+)?)"[^>]*hreflang', page)))
+                pages = ([(lang, get(f'{BASE}/problems/{pid}/{lang}')) for lang in langs]
+                         if args.languages == 'all' and len(langs) > 1 else [(langs[0] if len(langs) == 1 else '', page)])
+            except Exception as e:  # noqa: BLE001
+                print(f'[{n}] could not fetch {pid}: {e} (left unchecked)', file=sys.stderr)
+                batch = [p for p in batch if p != pid]
+                continue
+            for lang, pg in pages:
+                title, text = statement_text(pg)
+                if text:
+                    statements.append({'problem': pid, 'lang': lang, 'title': title, 'text': text,
+                                       'known': known.get(pid, [])})
+        if _stop.is_set():
+            return
+        new: list[dict] = []
+        if statements:
+            data = run_claude(batch_prompt(request, statements), args.model)
+            new = parse_entries(data.get('result') or '', {s['problem'] for s in statements})
+            cost = data.get('total_cost_usd') or 0
+        else:
+            cost = 0
+        with lock:
+            have = {e['title'] for e in state['entries']}
+            new = [e for e in new if e['title'] not in have]
+            state['entries'].extend(new)
+            state['checked'].extend(batch)
+            state['cost'] += cost
+            save()
+            print(f'[{n}/{len(batches)}] {len(state["checked"])}/{len(ids)} checked, '
+                  f'{len(state["entries"])} entries, ${state["cost"]:.2f}', flush=True)
+            for e in new:
+                print(f'    {e["priority"]}: {e["title"]}', flush=True)
+
+    def stop(signum, frame) -> None:
+        if _stop.is_set():
+            return
+        _stop.set()
+        print('\nstopping: progress is saved; run the same command again to resume', file=sys.stderr)
+        with _children_lock:
+            for proc in _children:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+    save()
+    failures = []
+    with concurrent.futures.ThreadPoolExecutor(args.jobs) as ex:
+        futures = {ex.submit(one, n, b): n for n, b in enumerate(batches, 1)}
+        for fut in concurrent.futures.as_completed(futures):
+            try:
+                fut.result()
+            except InterruptedError:
+                pass
+            except Exception as e:  # noqa: BLE001
+                failures.append(f'batch {futures[fut]}: {e}')
+                print(f'batch {futures[fut]} failed (its problems stay unchecked): {e}', file=sys.stderr)
+    print(f'\n{len(state["entries"])} entries in {out} (${state["cost"]:.2f} so far). Review and edit it, '
+          f'then: ./kpp-file -n {out}')
+    if failures or _stop.is_set():
+        print('Some problems were not checked: run the same command again to resume.', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
