@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Protocol
 
-from . import chardiff, claude, commitmsg, github, jobs, lessons, runner
+from . import chardiff, claude, commitmsg, github, jobs, lessons, review, runner
 from .config import Config
 from .jobs import Job
 from .verify import VerifyResult, normalize_error, parse_output
@@ -94,6 +94,7 @@ class Pipeline:
         # first goes first, so its baseline checks don't queue behind every later problem's verifiers.
         self.test_slots = Slots(cfg.test_concurrency)
         self._test_ticket = itertools.count()
+        self.review_sem = asyncio.Semaphore(cfg.review_concurrency)
         self._git_locks: dict[str, asyncio.Lock] = {}
         self._claude_procs: dict[str, asyncio.subprocess.Process] = {}
         self._interrupted: set[str] = set()
@@ -269,6 +270,8 @@ class Pipeline:
             render = self.cfg.render_dir / job.problem / 'claude'
             render.mkdir(parents=True, exist_ok=True)
             if test_errors:
+                # Its changes become a commit of their own unless its reply says AMEND (also if interrupted).
+                job.stack_commit, job.commit_msg_user = True, None
                 resumed = bool(job.claude_session)
                 prompt = claude.build_test_fix_prompt(self.dir(job), test_errors[0], resumed,
                                                       '' if resumed else known_lessons)
@@ -309,8 +312,13 @@ class Pipeline:
         for lesson in added:
             log(f'new lesson saved to {self.cfg.lessons_file}: {lesson}')
         if test_errors:
-            if result and commitmsg.from_claude(result):
-                job.claude_result = result
+            if amend_msg := commitmsg.from_claude(result, amend=True):
+                job.claude_result, job.stack_commit = f'COMMIT: {amend_msg}', False  # folded into the fix
+            elif commitmsg.from_claude(result):
+                job.claude_result, job.stack_commit = result, True  # a commit of its own on top of the fix
+            elif await self.dirty(job):  # no message: still never reuse or rewrite the fix's message
+                job.claude_result = 'COMMIT: Fix errors found by verifyproblem'
+            job.commit_msg_user = None  # what you typed was the fix's message
             if not await self.dirty(job):
                 what = 'failed' if res.returncode != 0 or facts.get('is_error') else 'changed nothing'
                 return await self._fail(job, jobs.TESTING, f'{test_errors[1]}\n\nClaude\'s attempt to fix the test errors '
@@ -347,6 +355,9 @@ class Pipeline:
         self._interrupted.discard(job.problem)
         log = self._log(job)
         if await self.dirty(job):
+            if test_errors:  # its own commit: never the fix's message
+                msg = commitmsg.from_claude(result)
+                job.claude_result = f'COMMIT: {msg}' if msg else 'COMMIT: Fix errors found by verifyproblem'
             log('Claude was interrupted; review what it changed so far (x discards it, f resumes Claude)')
             await self.ready(job)
             self._status(job, 'Claude interrupted')
@@ -377,7 +388,8 @@ class Pipeline:
         if files:  # make new files show up in the diff (and get committed by `git add -A`)
             await runner.capture(['git', 'add', '--intent-to-add', '--', *files], cwd=d)
         base = 'HEAD'
-        if job.commit_sha and job.base_sha and await self._head(job) == job.commit_sha:
+        # (with stack_commit, only the changes that become the next commit)
+        if job.commit_sha and job.base_sha and not job.stack_commit and await self._head(job) == job.commit_sha:
             base = job.base_sha  # show the whole fix: our commit, also after it has been pushed (job done)
         r = await runner.capture(['git', '--no-optional-locks', 'diff', '--no-color', '--no-ext-diff', '-U2', base], cwd=d)
         return DiffInfo(r.output, chardiff.parse_unified(r.output), base)
@@ -401,7 +413,8 @@ class Pipeline:
             if not r.ok:
                 error = f'git add -A failed:\n{r.output}'
             else:
-                amend = bool(job.commit_sha and not job.pushed and await self._head(job) == job.commit_sha)
+                amend = bool(job.commit_sha and not job.pushed and not job.stack_commit
+                             and await self._head(job) == job.commit_sha)
                 args = ['commit', '--amend', '-m', message] if amend else ['commit', '-m', message]
                 r = await runner.git(args, cwd=d, log_file=lf, on_line=log)
                 error = None if r.ok else f'git {" ".join(args[:2])} failed:\n{r.output}'
@@ -410,6 +423,7 @@ class Pipeline:
             return False
         job.commit_sha = await self._head(job)
         job.commit_msg = message
+        job.stack_commit = False
         log(f'committed {job.commit_sha[:10]}{" (amended)" if amend else ""}: {message}')
         return True
 
@@ -449,7 +463,23 @@ class Pipeline:
                     job.tests[name] = vr.to_dict()
             return vr
 
-        results = await asyncio.gather(*(verify(n, a) for n, a in self.cfg.verifiers.items()))
+        async def semantic_review() -> None:
+            show('review', True)
+            try:
+                await self._review(job)
+            finally:
+                show('review', False)
+
+        reviewing = asyncio.create_task(semantic_review()) if self.cfg.review else None
+        try:
+            results = await asyncio.gather(*(verify(n, a) for n, a in self.cfg.verifiers.items()))
+            if reviewing:
+                await reviewing
+        finally:
+            if reviewing and not reviewing.done():
+                reviewing.cancel()
+        rv = job.review if self.cfg.review else None
+        review_blocks = review.blocking(rv)
         failed = [vr for vr in results if not vr.passed]
         if failed:
             lines = []
@@ -465,13 +495,67 @@ class Pipeline:
                 if vr.note:
                     lines.append(f'  {vr.note}')
             message = '\n'.join(lines)
+            if review_blocks:
+                message += '\n\n' + review.describe(rv)
             fixable = [vr for vr in failed if vr.errors]
             if self.cfg.auto_test_fix and fixable and not job.test_fix_tried and not await self.dirty(job):
                 job.test_fix_tried = True
                 log('tests failed: giving Claude one attempt to fix the errors')
                 return await self.run_claude(job, test_errors=(self._errors_for_claude(fixable), message))
             return await self._fail(job, jobs.TESTING, message)
+        if review_blocks:
+            return await self._fail(job, jobs.TESTING, review.describe(rv) + (
+                '\n\nThe verifiers passed. r → review to change the fix or its message (m), '
+                'R to test and review again, p to push anyway.'))
+        if rv:
+            for line in review.describe(rv).splitlines():
+                log(line)
         await self.push(job)
+
+    async def _review(self, job: Job) -> None:
+        """Semantic review of base_sha..commit_sha by a second model; sets job.review. An OK verdict for the
+        same commit is reused (e.g. on R after a flaky verifier)."""
+        sha = job.commit_sha
+        if job.review and job.review.get('sha') == sha and job.review.get('verdict') == review.OK:
+            self._log(job)('review: reusing the OK verdict for this commit')
+            return
+        job.review = None
+        d = self.dir(job)
+        base = job.base_sha or f'origin/{self.cfg.branch}'
+        patch = await runner.capture(['git', '--no-pager', 'log', '-p', '--reverse', '-M', '--no-color',
+                                      '--no-ext-diff', '--format=commit %h%nmessage: %s%n%b', f'{base}..{sha}'], cwd=d)
+        if not patch.ok or not patch.output.strip():
+            job.review = {'sha': sha, 'verdict': None, 'text': '', 'error': f'no commits to review ({base}..{sha})'}
+            return
+        render = self.cfg.render_dir / job.problem / 'review'
+        render.mkdir(parents=True, exist_ok=True)
+        prompt = review.build_prompt(job.problem, d, job.issue, patch.output, render)
+        facts: dict = {}
+        log = self._log(job)
+
+        def on_line(line: str) -> None:
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                return
+            text, f = claude.describe_event(ev)
+            facts.update(f)
+            if text:
+                for t in text.splitlines():
+                    log('review ' + t)
+
+        async with self.review_sem:
+            res = await runner.run(review.cmd(prompt, render, self.cfg.review_model), cwd=d,
+                                   log_file=self.log_file(job, 'review'), on_line=on_line)
+        text = facts.get('result') or ''
+        verdict = review.parse(text)
+        error = None
+        if verdict is None:
+            error = f'reviewer exited {res.returncode}' if res.returncode or facts.get('is_error') else 'no VERDICT line'
+        body = '\n'.join(ln for ln in text.strip().splitlines() if not review.parse(ln))
+        job.review = {'sha': sha, 'verdict': verdict, 'text': body.strip() or (res.output[-1500:] if error else ''),
+                      'error': error}
+        self.hooks.changed(job)
 
     @staticmethod
     def _errors_for_claude(failed: list[VerifyResult], limit: int = 12000) -> str:
@@ -505,10 +589,30 @@ class Pipeline:
             return 0
         return sum(len(vr.errors) for vr in failed)
 
+    @classmethod
+    def override_summary(cls, job: Job) -> str:
+        """What `p` would ignore ('' if p is not possible): pre-existing test errors and/or the review's
+        objection (or unfinished review) — never a NEW error."""
+        if not job.tests or job.tested_sha not in (None, job.commit_sha):
+            return ''
+        failed_testing = job.stage == jobs.FAILED and job.failed_stage == jobs.TESTING
+        after_attempt = job.stage == jobs.REVIEW and job.test_fix_tried
+        if not (failed_testing or after_attempt):
+            return ''
+        failed = [vr for vr in map(VerifyResult.from_dict, job.tests.values()) if not vr.passed]
+        n = cls.ignorable_errors(job)
+        if failed and not n:
+            return ''
+        parts = [f'{n} pre-existing test error(s)'] if n else []
+        rv = job.review
+        if rv and rv.get('sha') == job.commit_sha and review.blocking(rv):
+            parts.append(f'the review\'s verdict {rv["verdict"]}' if rv.get('verdict') else 'the unfinished review')
+        return ' and '.join(parts)
+
     async def push_ignoring_preexisting(self, job: Job) -> None:
-        """The user's explicit override of the zero-error gate; never called automatically."""
-        n = self.ignorable_errors(job)
-        if not n:
+        """The user's explicit override of the zero-error gate and the review; never called automatically."""
+        ignored = self.override_summary(job)
+        if not ignored:
             return await self._fail(job, jobs.TESTING, (job.error or '') + '\n\nnot pushed: not all errors are pre-existing')
         log = self._log(job)
         if await self.dirty(job) and await self._head(job) == job.commit_sha:
@@ -518,10 +622,11 @@ class Pipeline:
             async with self.git_lock(job):
                 await runner.git(['reset', '--hard', job.commit_sha], cwd=self.dir(job), log_file=lf, on_line=log)
                 await runner.git(['clean', '-fd'], cwd=self.dir(job), log_file=lf, on_line=log)
-        log(f'pushing although the tests failed: the user chose to ignore {n} pre-existing error(s)')
+            job.stack_commit = False
+        log(f'pushing anyway: the user chose to ignore {ignored}')
         await self.push(job)
         if job.stage == jobs.DONE:
-            job.status += f' ({n} pre-existing test error(s) ignored)'
+            job.status += f' ({ignored} ignored)'
             self.hooks.changed(job)
 
     async def _baseline(self, job: Job, vr: VerifyResult) -> None:
@@ -596,6 +701,8 @@ class Pipeline:
         job.commit_sha = None
         job.tests = {}
         job.test_fix_tried = False
+        job.stack_commit = False
+        job.review = None
         self._set(job, jobs.FIXING, 'changes discarded')
 
     async def retry(self, job: Job) -> None:

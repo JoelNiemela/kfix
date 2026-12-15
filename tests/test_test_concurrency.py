@@ -12,7 +12,7 @@ from kfix.verify import VerifyResult
 @pytest.mark.parametrize('slots,n_jobs,expect_peak', [(1, 1, 1), (2, 1, 2), (3, 2, 3), (4, 2, 4)])
 def test_peak_parallel_runs(tmp_path, monkeypatch, slots, n_jobs, expect_peak):
     monkeypatch.setattr(config, 'STATE_DIR', tmp_path / 'state')
-    cfg = config.Config(no_push=True, error_log=tmp_path / 'e.log', problems_dir=tmp_path, test_concurrency=slots,
+    cfg = config.Config(no_push=True, review=False, error_log=tmp_path / 'e.log', problems_dir=tmp_path, test_concurrency=slots,
                         verifiers={'v1': ['v1', '{dir}'], 'v2': ['v2', '{dir}']})
     cfg.logs_dir.mkdir(parents=True)
     now = {'n': 0, 'peak': 0}
@@ -44,7 +44,7 @@ def test_peak_parallel_runs(tmp_path, monkeypatch, slots, n_jobs, expect_peak):
 def test_earlier_job_finishes_first(tmp_path, monkeypatch):
     """A failing job's baseline checks must not queue behind later jobs' verifier runs."""
     monkeypatch.setattr(config, 'STATE_DIR', tmp_path / 'state')
-    cfg = config.Config(no_push=True, error_log=tmp_path / 'e.log', problems_dir=tmp_path, test_concurrency=2,
+    cfg = config.Config(no_push=True, review=False, error_log=tmp_path / 'e.log', problems_dir=tmp_path, test_concurrency=2,
                         verifiers={'v1': ['v1', '{dir}'], 'v2': ['v2', '{dir}']})
     cfg.logs_dir.mkdir(parents=True)
     events = []

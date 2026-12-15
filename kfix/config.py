@@ -37,6 +37,9 @@ class Config:
     pushed_label: str = 'ready for reinstall'  # added to the issue after a real push; '' = don't label
     lessons_file: Path = DATA_DIR / 'lessons.md'  # shared memory of Claude runs (kfix/lessons.py)
     auto_test_fix: bool = True  # when tests fail, give headless Claude one attempt to fix the errors
+    review: bool = True  # semantic review of the commits by a second model, part of the test gate
+    review_model: str | None = 'sonnet'
+    review_concurrency: int = 3
 
     @property
     def jobs_dir(self) -> Path:

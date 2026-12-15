@@ -31,7 +31,7 @@ def lessons_section(lessons_text: str, lessons_file: Path | None, interactive: b
     if interactive and lessons_file:
         how = f'append it as one `- ` bullet at the end of {lessons_file} (change nothing else in that file)'
     else:
-        how = 'add a line of the form\nLESSON: <one or two sentences>\nbefore your COMMIT line'
+        how = 'add a line of the form\nLESSON: <one or two sentences>\nbefore your COMMIT (or AMEND) line'
     return known + f'''If you hit a mistake or pitfall that will likely recur in OTHER Kattis problems (not one specific to
 this problem, and not already listed above), {how}. Only general, reusable lessons; most runs add none.
 '''
@@ -96,10 +96,14 @@ Rules:
 - Only edit files inside {problem_dir}; do not run git. Your changes go to the user for review.
 
 {lessons_section(lessons_text, None, False)}
-Finish your reply with exactly one line of the form
+Your changes become a commit of their own on top of the fix (the fix's commit and message stay as
+they are), unless you correct the fix itself. Finish your reply with exactly one of these lines:
 COMMIT: <commit message>
-— a single-line commit message describing the WHOLE change (the original fix plus anything you change
-now), in this repository's style.
+— a separate commit: a single-line message describing ONLY what you change now (e.g. "Rename Python 2
+  submissions from .py to .py2"), in this repository's style. Use this for repairs of other package parts.
+AMEND: <commit message>
+— only if you corrected the fix itself (e.g. a [NEW] error it caused) and changed nothing else: your
+  change is folded into the fix's commit, and this single-line message describes the whole corrected fix.
 '''
 
 

@@ -50,7 +50,7 @@ an existing dirty clone is kept as is (its changes go straight to review).
 | `z` | any | toggle diff focus mode (trim long unchanged context) |
 | `x` | fixing, review, failed | discard all local changes (`reset --hard` to the starting commit + `clean -fd`) |
 | `R` | failed | retry the failed stage |
-| `p` | failed at testing, or in review after Claude's attempt at the test errors; every error pre-existing | push the tested commit anyway (asks first; never automatic). Changes made since that commit (Claude's attempt) are discarded |
+| `p` | failed at testing, or in review after Claude's attempt at the test errors; every test error pre-existing and/or the review objected | push the tested commit(s) anyway (asks first; never automatic). Changes made since that commit (Claude's attempt) are discarded |
 | `d` | any | drop the job (clone is kept) |
 
 ### Diff tab
@@ -83,9 +83,21 @@ its session if there is one. Claude may only fix those errors, and only non-dest
 correct the fix, or repair broken or outdated package parts (e.g. rename a Python 2 `.py` to `.py2`,
 fix a validator's syntax, update an outdated config key). It must not delete or regenerate data,
 change answers, delete submissions or weaken validators. Anything bigger is left for you, with an
-explanation. Its changes go to review as usual (`y` amends the commit and tests again). A second
-test failure is final. If Claude changes nothing, the job fails at testing with Claude's explanation.
+explanation. Its changes go to review as usual and become a **commit of their own** on top of the fix
+(the review diff shows only them, and the message field is for that commit), so the fix keeps its message.
+Only when Claude corrected the fix itself does it answer `AMEND:` instead of `COMMIT:`, and `y` then
+amends the fix's commit. Either way `y` tests again. A second test failure is final. If Claude changes nothing, the job fails at testing with Claude's explanation.
 The attempt resets on discard (`x`). Turn it off with `auto_test_fix = false`.
+
+**Semantic review.** The verifiers only show that the package isn't broken. Alongside them, a second
+model (`review_model`, default Sonnet) reads the issue and the commits to be pushed (`git log -p`), and
+checks that every point of the issue is done, that the change is correct (e.g. a bound against the input
+validator, the same fix in every language, LaTeX that renders), that nothing unrelated or destructive
+changed, and that each commit message describes its commit. It answers `OK`, `PROBLEM`, `INCOMPLETE` or
+`MESSAGE`; anything but `OK`, or a review that didn't finish, stops the push (Error and Tests tabs,
+`review.log`). Then `r` → review to change the fix or its message, `R` to test and review again, or `p` to
+push anyway. An `OK` for the same commit is reused on `R`. It costs about $0.05–0.15 per review and runs
+outside the `test_concurrency` slots (`review_concurrency`, default 3). Turn it off with `review = false`.
 
 **Parallel testing.** `test_concurrency` (default 2) is how many verifier runs, baseline checks
 included, go at once over all jobs. A job's two verifiers run side by side, and other jobs' runs

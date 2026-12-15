@@ -82,12 +82,14 @@ def typo_message(files: list[FileDiff]) -> str | None:
 
 
 _COMMIT_LINE = re.compile(r'^\s*COMMIT:\s*(.+?)\s*$', re.MULTILINE)
+_AMEND_LINE = re.compile(r'^\s*AMEND:\s*(.+?)\s*$', re.MULTILINE)
 
 
-def from_claude(result_text: str | None) -> str | None:
+def from_claude(result_text: str | None, amend: bool = False) -> str | None:
+    """The message of Claude's last COMMIT: line (AMEND: line with amend=True)."""
     if not result_text:
         return None
-    found = _COMMIT_LINE.findall(result_text)
+    found = (_AMEND_LINE if amend else _COMMIT_LINE).findall(result_text)
     if not found:
         return None
     msg = found[-1].strip().strip('`').strip()

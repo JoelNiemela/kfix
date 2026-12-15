@@ -48,6 +48,8 @@ class Job:
     tests: dict = field(default_factory=dict)  # verifier name -> VerifyResult.to_dict()
     tested_sha: str | None = None      # the commit that `tests` are the results for
     test_fix_tried: bool = False       # Claude already had its one automatic attempt at the test errors
+    stack_commit: bool = False         # the next approval adds a commit on top of commit_sha (no amend)
+    review: dict | None = None         # semantic review of commit_sha: sha, verdict, text, error
 
     # ---- persistence -------------------------------------------------
     def path(self, jobs_dir: Path) -> Path:

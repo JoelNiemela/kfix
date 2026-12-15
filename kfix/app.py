@@ -29,7 +29,7 @@ from textual.widgets import (
     TabPane,
 )
 
-from . import chardiff, claude, commitmsg, jobs, lessons
+from . import chardiff, claude, commitmsg, jobs, lessons, review
 from .config import Config
 from . import github
 from .github import parse_add_input
@@ -418,6 +418,8 @@ class KfixApp(App):
         inp = self.query_one('#commit-msg', Input)
         if not inp.has_focus:
             inp.value = msg
+        if job.stack_commit:
+            source += ', new commit on top of the fix'
         self.query_one('#commit-source', Label).update(f'msg ({source}): ')
 
     def _tests_text(self, job: Job) -> Text:
@@ -425,6 +427,15 @@ class KfixApp(App):
         if not job.tests:
             t.append('no test results yet', style='dim')
             return t
+        if rv := job.review:
+            ok = not review.blocking(rv)
+            stale = '' if rv.get('sha') == job.commit_sha else f' (of an earlier commit {(rv.get("sha") or "")[:10]})'
+            t.append(('✓ ' if ok else '✗ ') + review.describe(rv).split('\n', 1)[0] + stale + '\n',
+                     style='bold green' if ok else 'bold red')
+            body = review.describe(rv).split('\n', 1)[1:]
+            if body:
+                t.append(''.join('  ' + ln + '\n' for ln in body[0].splitlines()))
+            t.append('\n')
         for name, d in job.tests.items():
             vr = VerifyResult.from_dict(d)
             t.append(('✓ ' if vr.passed else '✗ ') + vr.summary() + '\n', style='bold green' if vr.passed else 'bold red')
@@ -466,7 +477,7 @@ class KfixApp(App):
             'open_render': cloned and not busy,
             'discard': fixable and not busy and cloned,
             'retry': job.stage == jobs.FAILED and not busy,
-            'push_anyway': not busy and self.pipeline.ignorable_errors(job) > 0,
+            'push_anyway': not busy and bool(self.pipeline.override_summary(job)),
             'drop': not busy,
         }
         if action in rules:
@@ -679,9 +690,10 @@ class KfixApp(App):
         job = self._need_job()
         if not job:
             return
-        n = self.pipeline.ignorable_errors(job)
-        if not n:
-            self.notify('only possible when the tests failed and every error is [pre-existing]', severity='warning')
+        ignored = self.pipeline.override_summary(job)
+        if not ignored:
+            self.notify('only possible when the tests failed with only [pre-existing] errors, or the review objected',
+                        severity='warning')
             return
 
         def done(yes: bool | None) -> None:
@@ -689,8 +701,8 @@ class KfixApp(App):
                 self._spawn(job, self.pipeline.push_ignoring_preexisting(job))
 
         self.push_screen(ConfirmModal(
-            f'Push {job.problem} although the tests failed? All {n} error(s) (counted per verifier) are also on origin/{self.cfg.branch}'
-            f' (pre-existing), none is new.'
+            f'Push {job.problem} anyway, ignoring {ignored}? (Test errors are counted per verifier; pre-existing '
+            f'ones are also on origin/{self.cfg.branch}, and no error is new.)'
             + (f' The changes made since the tested commit {job.commit_sha[:10]} (Claude\'s attempt at the errors)'
                ' are discarded first.' if job.stage == jobs.REVIEW else '')
             + (f' The issue will be labelled "{self.cfg.pushed_label}".' if job.issue and self.cfg.pushed_label else '')), done)

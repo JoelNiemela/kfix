@@ -48,7 +48,7 @@ class Hooks:
 
 def setup(tmp_path, monkeypatch, *, claude_changes: bool, fails_again=False):
     monkeypatch.setattr(config, 'STATE_DIR', tmp_path / 'state')
-    cfg = config.Config(no_push=True, error_log=tmp_path / 'err.log', problems_dir=tmp_path,
+    cfg = config.Config(no_push=True, review=False, error_log=tmp_path / 'err.log', problems_dir=tmp_path,
                         lessons_file=tmp_path / 'lessons.md', verifiers={'vp': ['vp', '{dir}']})
     for d in (cfg.jobs_dir, cfg.logs_dir, cfg.render_dir):
         d.mkdir(parents=True, exist_ok=True)
