@@ -1,4 +1,5 @@
-"""GitHub access through `gh`: reads issues; the only write is add_label(). kfix never comments on or closes issues."""
+"""GitHub access through `gh`: reads issues. Writes: add_label() after a real push, and create_issue() only
+when the user accepts a draft issue and confirms it. kfix never comments on or closes issues."""
 
 from __future__ import annotations
 
@@ -90,6 +91,23 @@ async def add_label(repo: str, number: int, label: str) -> None:
         raise RuntimeError(f'gh issue edit {number} -R {repo} --add-label {label!r} failed: {err.decode().strip()}')
 
 
+
+
+async def create_issue(repo: str, title: str, body: str, labels: list[str]) -> tuple[str, int]:
+    """File an issue; (url, number). Called ONLY after the user accepted a draft and confirmed it."""
+    args = ['gh', 'issue', 'create', '-R', repo, '--title', title, '--body-file', '-']
+    for label in labels:
+        args += ['--label', label]
+    proc = await asyncio.create_subprocess_exec(*args, stdin=asyncio.subprocess.PIPE,
+                                                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    out, err = await proc.communicate(body.encode())
+    if proc.returncode != 0:
+        raise RuntimeError(f'gh issue create -R {repo} failed: {err.decode().strip() or out.decode().strip()}')
+    url = out.decode().strip().splitlines()[-1]
+    m = _ISSUE_URL.match(url)
+    if not m:
+        raise RuntimeError(f'gh issue create printed no issue URL: {out.decode().strip()!r}')
+    return url, int(m.group(2))
 
 
 async def open_issues(repo: str) -> list[dict]:

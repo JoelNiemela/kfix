@@ -3,7 +3,7 @@
 Single-terminal pipeline for fixing issues in `kattis-problems/*` repositories, several problems at a time.
 
 ```
-new → cloning → fixing → review → committing → testing → pushing → done
+(draft →) new → cloning → fixing → review → committing → testing → pushing → done
                   ↑         │                     │
                   └ feedback/edit ┘      failed (any stage) → R to retry
 ```
@@ -26,6 +26,7 @@ kfix doctor                              # lists anything still missing
 kfix add 355 349 xorsist     # issue numbers, issue URLs or problem ids (a problem id finds its open issue)
 kfix add 349 diffrun         # issue whose title lacks the "problemid:" prefix
 kfix                         # the TUI (also picks up jobs added from another shell)
+kfix search "punctuation issues in statements on open.kattis.com"   # finds issues → DRAFT jobs
 kfix list | kfix doctor | kfix drop <problem>
 KFIX_NO_PUSH=1 kfix          # dry run: push becomes `git push --dry-run`
 ```
@@ -39,12 +40,14 @@ an existing dirty clone is kept as is (its changes go straight to review).
 | key | stage | action |
 |---|---|---|
 | `a` | any | add issues / problems |
+| `s` | any | search for issues (asks what to look for): each finding becomes a draft job. `s` again stops a running search |
 | `c` | fixing, review, failed | headless Claude fix (`claude -p`, runs in parallel; output in the Log tab) |
 | `C` | fixing, review, failed | interactive Claude in the problem dir (suspends the TUI) |
 | `i` | claude (running or queued) | interrupt headless Claude (asks first). What it changed so far goes to review; `f` resumes its session |
-| `e` | fixing, review, failed | open `$EDITOR` on `problem_statement/problem*.tex` |
+| `e` | fixing, review, failed | open `$EDITOR` on `problem_statement/problem*.tex` (on a draft: edit its title, description and labels) |
 | `r` | fixing, failed | done editing elsewhere → review |
 | `f` | fixing, review, failed | feedback to Claude (resumes its session) |
+| `y` | draft | file the draft issue — only after a confirmation that shows its exact title, labels and body — then clone and start headless Claude |
 | `y` | review | approve: commit (amends kfix's own unpushed commit), run both verifiers, push |
 | `m` | review | edit the commit message (Enter saves, Esc leaves) |
 | `o` | any (cloned) | render HTML + PDF of the working tree and open both in the default web browser (`browser` in the config to choose another) |
@@ -53,6 +56,19 @@ an existing dirty clone is kept as is (its changes go straight to review).
 | `R` | failed | retry the failed stage |
 | `p` | failed at testing, or in review after Claude's attempt at the test errors; every test error pre-existing and/or the review objected | push the tested commit(s) anyway (asks first; never automatic). Changes made since that commit (Claude's attempt) are discarded |
 | `d` | any | drop the job (clone is kept) |
+
+### Draft issues (search)
+
+`s` (or `kfix search "<what to look for>"` in another shell) runs a headless Claude (`search_model`,
+default Sonnet) that reads statements on open.kattis.com and the issue tracker. It can't change files or
+write to GitHub: its tools are read-only (`curl`, `gh issue list/view`). Each finding it verifies becomes
+a job in the **draft** stage as soon as it's found, in the issue-list format (title `<problemid>: …`, a
+quoted context). Findings already in an open issue, or for a problem with an active job, are skipped; at
+most `search_max_drafts` (20) per search. Its log is in `logs/_search/`.
+
+**Nothing is filed without you.** On a draft: `e` edits it, `d` rejects it, `y` shows exactly what would
+be filed and files it to the issue tracker only if you answer `y` again. Then the job continues as if
+you had added the new issue: clone, and headless Claude starts on the fix.
 
 ### Diff tab
 
@@ -134,9 +150,9 @@ Red row + Error tab + terminal bell + `notify-send`, and a line in `~/problems/k
   focus_context = 80
   ```
 
-kfix reads GitHub issues (`gh issue view` / `gh issue list`). Its only write is adding the label
-`ready for reinstall` to the issue after a real push (not in a dry run; `pushed_label` in the config, empty to turn off).
-It never comments on or closes issues.
+kfix reads GitHub issues (`gh issue view` / `gh issue list`). It writes only twice: it adds the label
+`ready for reinstall` to the issue after a real push (not in a dry run; `pushed_label` in the config, empty
+to turn off), and it files a draft issue when you accept it and confirm. It never comments on or closes issues.
 
 ## Tests
 

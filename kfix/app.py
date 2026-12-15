@@ -29,7 +29,7 @@ from textual.widgets import (
     TabPane,
 )
 
-from . import chardiff, claude, commitmsg, jobs, lessons, review
+from . import chardiff, claude, commitmsg, drafts, jobs, lessons, review
 from .config import Config
 from . import github
 from .github import parse_add_input
@@ -40,6 +40,7 @@ from .verify import VerifyResult
 SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 
 STAGE_STYLE = {
+    jobs.DRAFT: 'magenta',
     jobs.NEW: 'yellow', jobs.CLONING: 'yellow', jobs.CLAUDE: 'yellow', jobs.COMMITTING: 'yellow',
     jobs.TESTING: 'yellow', jobs.PUSHING: 'yellow', jobs.FIXING: 'bold cyan', jobs.REVIEW: 'bold cyan',
     jobs.FAILED: 'bold red', jobs.DONE: 'green', jobs.ABANDONED: 'dim',
@@ -138,6 +139,7 @@ class KfixApp(App):
     """
     BINDINGS = [
         Binding('a', 'add', 'Add'),
+        Binding('s', 'search', 'Search→drafts'),
         Binding('c', 'claude', 'Claude'),
         Binding('C,shift+c', 'claude_interactive', 'Claude (interactive)'),
         Binding('i', 'interrupt', 'Interrupt Claude'),
@@ -281,6 +283,8 @@ class KfixApp(App):
             icon = '✓'
         elif job.stage in (jobs.FIXING, jobs.REVIEW):
             icon = '▶'
+        elif job.stage == jobs.DRAFT:
+            icon = '?'
         else:
             icon = ' '
         stage = job.stage if job.stage != jobs.FAILED else f'failed@{job.failed_stage}'
@@ -320,12 +324,14 @@ class KfixApp(App):
     def _scan_new_jobs(self) -> None:
         for p in self.cfg.jobs_dir.glob('*.json'):
             name = p.stem
-            if name in self.jobs:
+            if name in self.jobs and not (self.jobs[name].stage in jobs.FINISHED and name not in self.busy):
                 continue
             try:
                 job = Job.load(p)
             except Exception:  # noqa: BLE001
                 continue
+            if name in self.jobs and job.stage in jobs.FINISHED:
+                continue  # unchanged finished job
             self.jobs[job.problem] = job
             self.refresh_table()
             if job.stage == jobs.NEW:
@@ -358,7 +364,13 @@ class KfixApp(App):
     def refresh_detail(self, job: Job, stage_changed: bool = False) -> None:
         issue = job.issue
         md = f'# {job.problem}\n\n'
-        if issue:
+        if job.stage == jobs.DRAFT and job.draft:
+            d = job.draft
+            md += ('**DRAFT — not filed.** `y` files it to '
+                   f'{self.cfg.issue_repo} (after you confirm) and starts working on it · `e` edit · `d` reject\n\n'
+                   f'found by the search: *{d.get("request", "")}*\n\n---\n\n'
+                   f'**{d["title"]}**  \nlabels: {", ".join(d["labels"])}\n\n```text\n{d["description"]}\n```\n')
+        elif issue:
             md += f'**[#{issue["number"]}]({issue["url"]})** {issue["title"]}  \n'
             md += f'labels: {", ".join(issue.get("labels", [])) or "-"} · state: {issue.get("state", "?")}  \n'
             if 'assignees' in issue:  # jobs added by an older kfix have no people recorded
@@ -387,7 +399,7 @@ class KfixApp(App):
             tabs = self.query_one('#detail', TabbedContent)
             if job.stage == jobs.FAILED:
                 tabs.active = 'tab-error'
-            elif job.stage == jobs.FIXING:
+            elif job.stage in (jobs.FIXING, jobs.DRAFT):
                 tabs.active = 'tab-issue'
             elif job.stage == jobs.REVIEW:
                 tabs.active = 'tab-diff'
@@ -455,7 +467,7 @@ class KfixApp(App):
 
     # ---- actions -------------------------------------------------------
     def check_action(self, action: str, parameters) -> bool | None:
-        always = {'add', 'quit', 'toggle_focus', 'command_palette'}
+        always = {'add', 'search', 'quit', 'toggle_focus', 'command_palette'}
         if action in always or action.startswith(('focus', 'scroll', 'select', 'cursor')):
             return True
         job = self.job
@@ -469,9 +481,9 @@ class KfixApp(App):
             'claude': fixable and not busy,
             'claude_interactive': fixable and not busy,
             'interrupt': self.pipeline.claude_running(job),
-            'edit': fixable and not busy,
+            'edit': (fixable or job.stage == jobs.DRAFT) and not busy,
             'ready': job.stage in (jobs.FIXING, jobs.FAILED) and fixable and not busy,
-            'approve': job.stage == jobs.REVIEW and not busy,
+            'approve': job.stage in (jobs.REVIEW, jobs.DRAFT) and not busy,
             'message': job.stage == jobs.REVIEW,
             'feedback': fixable and not busy,
             'open_render': cloned and not busy,
@@ -566,7 +578,87 @@ class KfixApp(App):
                                          lessons.read(lf), lf, interactive=True)
             await self._foreground(job, claude.interactive_cmd(prompt, render, self.cfg.claude_model, lf.parent))
 
+    def _accept_draft(self, job: Job) -> None:
+        """Files the issue only after an explicit yes to the exact title, labels and body."""
+        d = job.draft or {}
+
+        def done(yes: bool | None) -> None:
+            if yes and job.stage == jobs.DRAFT:
+                self._spawn(job, self.pipeline.accept_draft(job))
+
+        self.push_screen(ConfirmModal(
+            f'File this issue to {self.cfg.issue_repo} on GitHub, then clone {job.problem} and start Claude on it?\n\n'
+            f'{d.get("title")}\nlabels: {", ".join(d.get("labels", []))}\n\n{drafts.issue_body(d.get("description", ""))}'),
+            done)
+
+    def action_search(self) -> None:
+        if self.pipeline.searching:
+            def stop(yes: bool | None) -> None:
+                if yes:
+                    self.run_worker(self.pipeline.stop_search(), exclusive=False)
+            self.push_screen(ConfirmModal('A search is running. Stop it? (The drafts it found so far are kept.)'), stop)
+            return
+
+        def done(value: str | None) -> None:
+            if value and value.strip():
+                self.run_worker(partial(self._search, value.strip()), exclusive=False)
+
+        self.push_screen(InputModal(
+            f'Search for issues; each finding becomes a DRAFT job (nothing is filed until you accept it). '
+            f'Model {self.cfg.search_model or "default"}, at most {self.cfg.search_max_drafts} drafts.',
+            'e.g. punctuation issues in statements on open.kattis.com'), done)
+
+    async def _search(self, request: str) -> None:
+        base = self.sub_title
+        count = 0
+
+        def on_draft(job: Job) -> None:
+            nonlocal count
+            count += 1
+            self.jobs[job.problem] = job
+            self.refresh_table()
+            self.sub_title = f'searching… {count} draft(s) — s to stop'
+            self.notify(job.draft['title'], title='new draft', timeout=6)
+
+        self.sub_title = 'searching… — s to stop'
+        self.notify(f'searching: {request}\nlog: {self.cfg.logs_dir / "_search"}', title='kfix search', timeout=8)
+        try:
+            made = await self.pipeline.search(request, on_draft=on_draft)
+            self.notify(f'search finished: {len(made)} draft(s)', title='kfix search', timeout=10)
+        except Exception as e:  # noqa: BLE001
+            self.notify(f'search failed: {e}', title='kfix search', severity='error', timeout=15)
+        finally:
+            self.sub_title = base
+
+    async def _edit_draft(self, job: Job) -> None:
+        path = self.cfg.jobs_dir.parent / 'drafts' / f'{job.problem}.txt'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(drafts.to_text(job.draft))
+        editor = os.environ.get('VISUAL') or os.environ.get('EDITOR') or 'vi'
+        self.busy.add(job.problem)
+        try:
+            with self.suspend():
+                driver = self._driver
+                if driver is not None:
+                    driver.write = lambda data: None  # see _foreground
+                try:
+                    proc = await asyncio.create_subprocess_exec(*shlex.split(editor), str(path))
+                    await proc.wait()
+                finally:
+                    if driver is not None:
+                        del driver.write
+            self.refresh(repaint=True, layout=True)
+            try:
+                self.pipeline.update_draft(job, path.read_text())
+            except ValueError as e:
+                self.notify(f'draft not changed: {e}', severity='error', timeout=10)
+        finally:
+            self.busy.discard(job.problem)
+            self.refresh_bindings()
+
     async def action_edit(self) -> None:
+        if (job := self.job) and job.stage == jobs.DRAFT:
+            return await self._edit_draft(job)
         if job := self._need_job():
             d = self.pipeline.dir(job)
             files = sorted((d / 'problem_statement').glob('problem*.tex')) or [d]
@@ -606,6 +698,8 @@ class KfixApp(App):
         job = self._need_job()
         if not job:
             return
+        if job.stage == jobs.DRAFT:
+            return self._accept_draft(job)
         shown = self.diffs.get(job.problem)
         current = await self.pipeline.diff(job)
         if shown is None or shown.digest != current.digest:
