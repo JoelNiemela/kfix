@@ -134,6 +134,48 @@ def entries_in(path: Path) -> list[tuple[str, str]]:
     return found
 
 
+ORDER = list(SECTIONS)
+_TAG = re.compile(r'^\[(EXTRA HIGH|HIGH|MEDIUM|LOW)\]\s*')
+
+
+def _subs(e: dict) -> list[tuple[str, str, list[str]]]:
+    """(priority, title, context lines) of each finding of an entry."""
+    lines = e['description'].split('\n')
+    if not any(l.startswith('- ') for l in lines):
+        return [(e['priority'], e['title'].split(':', 1)[1].strip(), ['  ' + l.strip() for l in lines if l.strip()])]
+    out: list[list] = []
+    for l in lines:
+        if l.startswith('- '):
+            m = _TAG.match(l[2:])
+            out.append([m.group(1) if m else e['priority'], _TAG.sub('', l[2:]), []])
+        elif out:
+            out[-1][2].append(l)
+    return [tuple(x) for x in out]
+
+
+def short_title(pid: str, titles: list[str], limit: int = 200) -> str:
+    title, n = f'{pid}: ', 0
+    for k, t in enumerate(titles):
+        rest = len(titles) - k - 1
+        cand = title + (', ' if n else '') + t
+        if n and len(cand) + (len(f' and {rest} more') if rest else 0) > limit:
+            break
+        title, n = cand, n + 1
+    return title + (f' and {len(titles) - n} more' if n < len(titles) else '')
+
+
+def merge(a: dict, b: dict) -> dict:
+    """One entry per problem (kpp-file files one issue per problem): b's findings join a's."""
+    subs = sorted(_subs(a) + _subs(b), key=lambda s: ORDER.index(s[0]))
+    prio = subs[0][0]
+    desc = []
+    for p, t, ctx in subs:
+        desc.append(f'- [{p}] {t}' if p != prio else f'- {t}')
+        desc += ctx
+    return {'problem': a['problem'], 'priority': prio, 'description': '\n'.join(desc),
+            'title': short_title(a['problem'], [t for _, t, _ in subs])}
+
+
 def render(entries: list[dict]) -> str:
     parts = []
     for key, header in SECTIONS.items():
@@ -182,6 +224,7 @@ Rules:
   or style, no British/American spelling differences, nothing you are unsure about. Precision matters far
   more than recall: most statements have no issue, and reporting nothing is fine.
 - Skip what is listed as "already reported" for a problem.
+- ONE entry per problem: a problem in several languages gets a single entry covering all its findings.
 
 Entry format:
 {FORMAT}
@@ -341,7 +384,14 @@ def main(argv: list[str] | None = None) -> int:
         with lock:
             have = {e['title'] for e in state['entries']}
             new = [e for e in new if e['title'] not in have]
-            state['entries'].extend(new)
+            for e in new:
+                if len(e['title']) > 200:
+                    e['title'] = short_title(e['problem'], [t for _, t, _ in _subs(e)])
+                at = next((i for i, x in enumerate(state['entries']) if x['problem'] == e['problem']), None)
+                if at is None:
+                    state['entries'].append(e)
+                else:  # e.g. the same problem's English and Swedish statements: one entry
+                    state['entries'][at] = merge(state['entries'][at], e)
             state['checked'].extend(batch)
             state['cost'] += cost
             save()
