@@ -466,10 +466,12 @@ class KfixApp(App):
     def _render_diff_view(self, view: Static, info: DiffInfo) -> None:
         def section(part: DiffInfo, title: str) -> Text:
             st = chardiff.stats(part.files)
-            head = Text(f'{title} · {st["files"]} file(s), {st["changed"]} changed, '
-                        f'{st["added"]} added, {st["removed"]} removed line(s) · focus {"on" if self.focus_mode else "off"} (z)\n\n',
-                        style='dim')
-            return head + chardiff.render_rich(part.files, self.focus_mode, self.cfg.focus_context)
+            out = Text()
+            out.append(f'{title} · {st["files"]} file(s), {st["changed"]} changed, '
+                       f'{st["added"]} added, {st["removed"]} removed line(s) · focus {"on" if self.focus_mode else "off"} (z)\n\n',
+                       style='dim')
+            out.append_text(chardiff.render_rich(part.files, self.focus_mode, self.cfg.focus_context))
+            return out
 
         committed = info.committed if info.committed and info.committed.text.strip() else None
         if committed is None:
@@ -479,10 +481,12 @@ class KfixApp(App):
                 view.update(section(info, f'vs {info.base[:10]}'))
             return
         # A new commit will be stacked on the earlier fix commit: show both, newest first.
-        out = Text('NEW COMMIT (not committed yet)\n', style='bold yellow')
-        out += section(info, 'vs HEAD') if info.text.strip() else Text('(no changes yet)\n', style='dim')
-        out += Text('\n\nEARLIER COMMIT(S) OF THIS FIX\n', style='bold')
-        out += section(committed, f'{committed.base[:10]}..HEAD')
+        # (styles only on the spans: a Text's own style= is the base style of everything appended to it)
+        out = Text()
+        out.append('NEW COMMIT (not committed yet)\n', style='bold yellow')
+        out.append_text(section(info, 'vs HEAD') if info.text.strip() else Text('(no changes yet)\n', style='dim'))
+        out.append('\n\nEARLIER COMMIT(S) OF THIS FIX\n', style='bold')
+        out.append_text(section(committed, f'{committed.base[:10]}..HEAD'))
         view.update(out)
 
     def _tests_text(self, job: Job) -> Text:
