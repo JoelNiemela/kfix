@@ -30,7 +30,8 @@ kfix list | kfix doctor | kfix drop <problem>
 KFIX_NO_PUSH=1 kfix          # dry run: push becomes `git push --dry-run`
 ```
 
-Problems are cloned to `~/problems/<id>` (same as `clone.sh`); an existing clean clone is pulled,
+Problems are cloned to `~/problems/.kfix-problems/<id>` (`problems_dir`), apart from your own clones in
+`~/problems/<id>`; an existing clean clone there is pulled,
 an existing dirty clone is kept as is (its changes go straight to review).
 
 ### Keys (only the ones that apply to the selected job are shown)
@@ -129,6 +130,7 @@ Red row + Error tab + terminal bell + `notify-send`, and a line in `~/problems/k
   claude_concurrency = 3
   test_concurrency = 2   # verifier runs at once, over all jobs
   claude_model = "opus"
+  problems_dir = "~/problems/.kfix-problems"   # where kfix clones problems (the default)
   focus_context = 80
   ```
 

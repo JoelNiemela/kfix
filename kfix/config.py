@@ -16,7 +16,7 @@ CONFIG_FILE = Path(os.environ.get('XDG_CONFIG_HOME', HOME / '.config')) / 'kfix'
 
 @dataclass
 class Config:
-    problems_dir: Path = HOME / 'problems'
+    problems_dir: Path = HOME / 'problems' / '.kfix-problems'  # kfix's own clones, one per problem
     org: str = 'kattis-problems'
     issue_repo: str = 'kattis-problems/issue-tracker'
     branch: str = 'main'
@@ -70,7 +70,7 @@ def load() -> Config:
             setattr(cfg, key, value)
     if os.environ.get('KFIX_NO_PUSH') not in (None, '', '0'):
         cfg.no_push = True
-    for d in (cfg.jobs_dir, cfg.logs_dir, cfg.render_dir, cfg.baseline_dir):
+    for d in (cfg.problems_dir, cfg.jobs_dir, cfg.logs_dir, cfg.render_dir, cfg.baseline_dir):
         d.mkdir(parents=True, exist_ok=True)
     from . import lessons
     lessons.ensure(cfg.lessons_file)
