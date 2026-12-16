@@ -21,7 +21,9 @@ class VerifyResult:
     n_warnings: int | None = None
     table: str = ''
     missing_toolchains: list[str] = field(default_factory=list)
-    preexisting: list[bool] | None = None  # parallel to `errors`, filled by the baseline diagnostic
+    # parallel to `errors`, filled by the baseline diagnostic: True (also on the baseline), False (new), or
+    # UNMASKED (truthy: its file already failed differently on the baseline, which hid this error)
+    preexisting: list[bool | str] | None = None
     note: str = ''
 
     @property
@@ -91,6 +93,36 @@ def parse_output(name: str, text: str, returncode: int | None) -> VerifyResult:
     res.table = '\n'.join(table_lines)
     res.missing_toolchains = sorted({m.group(1) for e in res.errors for m in _TOOLCHAIN.finditer(e)})
     return res
+
+
+UNMASKED = 'unmasked'
+
+_SUBJECT = re.compile(r'\b(?:accepted|wrong_answer|time_limit_exceeded|run_time_error|memory_limit_exceeded|'
+                      r'output_limit_exceeded|partially_accepted|rejected)/[^\s:()\[\],]+'
+                      r'|\bvalidator \S+')
+
+
+def error_subjects(err: str) -> set[str]:
+    """The submissions/validators an error is about (e.g. "time_limit_exceeded/x.cpp")."""
+    return set(_SUBJECT.findall(err.split('\n', 1)[0]))
+
+
+def tag(flag) -> str:
+    """The prefix for an error, from its `preexisting` flag."""
+    if flag == UNMASKED:
+        return '[pre-existing, was hidden by another error] '
+    return '[pre-existing] ' if flag else '[NEW] '
+
+
+def compare_to_baseline(errors: list[str], problem_dir: str, base_errors: list[str], base_dir: str) -> list:
+    """The `preexisting` flags of `errors` against a baseline run's errors. A file that failed differently
+    on the baseline (e.g. a compile error the fix's repairs cured) hid the new error there: UNMASKED, not
+    caused by the fix (printerscheduling: a TLE submission reached its output limit once it compiled)."""
+    known = {normalize_error(e, base_dir) for e in base_errors}
+    failed_before = set().union(*(error_subjects(e) for e in base_errors)) if base_errors else set()
+    return [True if normalize_error(e, problem_dir) in known
+            else UNMASKED if error_subjects(e) & failed_before else False
+            for e in errors]
 
 
 def normalize_error(err: str, problem_dir: str) -> str:

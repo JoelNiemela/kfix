@@ -35,6 +35,7 @@ from .jobs import Job
 from .joblist import JobList
 from .pipeline import DiffInfo, Pipeline
 from .verify import VerifyResult
+from .verify import tag as verify_tag
 
 SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 
@@ -511,7 +512,7 @@ class KfixApp(App):
             for i, e in enumerate(vr.errors):
                 tag = ''
                 if vr.preexisting is not None and i < len(vr.preexisting):
-                    tag = '[pre-existing] ' if vr.preexisting[i] else '[NEW] '
+                    tag = verify_tag(vr.preexisting[i])
                 t.append(f'  {tag}{e}\n', style='red')
             if vr.note:
                 t.append(f'  {vr.note}\n', style='dim')

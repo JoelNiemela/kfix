@@ -16,7 +16,8 @@ from typing import Protocol
 from . import chardiff, claude, commitmsg, github, jobs, lessons, review, runner
 from .config import Config
 from .jobs import Job
-from .verify import VerifyResult, normalize_error, parse_output
+from .verify import VerifyResult, compare_to_baseline, parse_output
+from .verify import tag as verify_tag
 
 
 # verifyproblem is Python: unbuffered, its lines arrive (and are timestamped in the logs) as they happen
@@ -556,7 +557,7 @@ class Pipeline:
                 for i, e in enumerate(vr.errors):
                     tag = ''
                     if vr.preexisting is not None and i < len(vr.preexisting):
-                        tag = '[pre-existing] ' if vr.preexisting[i] else '[NEW] '
+                        tag = verify_tag(vr.preexisting[i])
                     lines.append(f'  {tag}{e.splitlines()[0]}')
                 if vr.note:
                     lines.append(f'  {vr.note}')
@@ -635,7 +636,7 @@ class Pipeline:
             for i, e in enumerate(vr.errors):
                 tag = ''
                 if vr.preexisting is not None and i < len(vr.preexisting):
-                    tag = '[pre-existing] ' if vr.preexisting[i] else '[NEW] '
+                    tag = verify_tag(vr.preexisting[i])
                 groups.setdefault((tag, _error_kind(e)), []).append(e)
             for (tag, _), errs in groups.items():
                 e = errs[0] if len(errs[0]) <= 2000 else errs[0][:2000] + ' …(cut)'
@@ -729,8 +730,7 @@ class Pipeline:
             cmd = [a.replace('{dir}', str(wt)) for a in argv]
             res = await runner.run(cmd, cwd=self.cfg.problems_dir, log_file=lf, on_line=log, env=UNBUFFERED)
             base = parse_output(vr.name, res.output, res.returncode)
-            known = {normalize_error(e, str(wt)) for e in base.errors}
-            vr.preexisting = [normalize_error(e, str(d)) in known for e in vr.errors]
+            vr.preexisting = compare_to_baseline(vr.errors, str(d), base.errors, str(wt))
             vr.note = f'baseline (origin/{self.cfg.branch}): {base.summary()}'
         finally:
             shutil.rmtree(parent, ignore_errors=True)
