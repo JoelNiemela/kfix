@@ -15,7 +15,24 @@ ALLOWED_TOOLS = ','.join([
     'Bash(ls:*)', 'Bash(cat:*)', 'Bash(head:*)', 'Bash(tail:*)', 'Bash(wc:*)', 'Bash(grep:*)',
     'Bash(diff:*)', 'Bash(file:*)', 'Bash(sort:*)', 'Bash(uniq:*)', 'Bash(echo:*)',
     'Bash(mv:*)',
+    # to test a repair: kfix runs verifyproblem on the package anyway; -fsyntax-only writes no files
+    'Bash(verifyproblem:*)', 'Bash(g++ -fsyntax-only:*)',
 ])
+
+
+def commands_section(problem_dir: Path) -> str:
+    """How to run commands headless. Nobody approves anything, so a Bash call is refused unless every part
+    of it is allowed: in kfix's logs `cd x && ...`, `D=...; problem2pdf ...; echo $?` and the like were
+    refused hundreds of times, even when each command was allowed."""
+    return f'''Running commands: no human is there to approve anything, so a Bash call is refused unless every
+command in it is allowed: problem2pdf, problem2html, pdftotext, ls, cat, head, tail, wc, grep, diff,
+file, sort, uniq, echo, mv, verifyproblem, g++ -fsyntax-only. Pipes and chains of these (`|`, `;`,
+`&&`, `2>&1`) are fine. Refused: shell variables (`D=...`, `$D`), `$?`, `$(...)`, loops, `cd` (your
+working directory is already {problem_dir}; use full paths), and any other program (python3, find, sed
+-i, ...). Use the Edit tool to change files. To test a repair, run e.g.
+`verifyproblem {problem_dir} -p submissions` (the directory first; parts: config, data, graders,
+statement, submissions, validators) or `g++ -fsyntax-only -std=gnu++17 <file>`.
+'''
 
 STYLE_EXAMPLES = '''\
 Fix typo in problem statement: "arrangment" to "arrangement"
@@ -65,6 +82,7 @@ Rules:
   The HTML statement uses MathJax for math: text inside \\texttt/\\mbox/\\text in math mode is shown literally.
 - If the issue is invalid, already fixed, or needs a decision from a human, change nothing and explain why.
 
+{'' if interactive else commands_section(problem_dir)}
 {lessons_section(lessons_text, lessons_file, interactive)}
 Finish your reply with exactly one line of the form
 COMMIT: <commit message>
@@ -95,6 +113,7 @@ Rules:
   judgement call), leave it, change nothing for it, and explain why.
 - Only edit files inside {problem_dir}; do not run git. Your changes go to the user for review.
 
+{commands_section(problem_dir)}
 {lessons_section(lessons_text, None, False)}
 Your changes become a commit of their own on top of the fix (the fix's commit and message stay as
 they are), unless you correct the fix itself. Finish your reply with exactly one of these lines:

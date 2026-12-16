@@ -7,6 +7,7 @@ import hashlib
 import heapq
 import itertools
 import json
+import re
 import shutil
 import time
 from pathlib import Path
@@ -68,6 +69,13 @@ class _SlotsCtx:
 
     async def __aexit__(self, *exc):
         self.slots.release()
+
+
+def _error_kind(err: str) -> str:
+    """An error with its file names and test cases blanked out: errors of the same kind compare equal."""
+    lines = err.strip().splitlines() or ['']
+    blank = lambda t: re.sub(r'\S*/\S+|\S+\.(in|ans|py|cpp|java)\b', '<file>', t)
+    return blank(lines[0]) + ' | ' + blank(lines[-1])
 
 
 class Hooks(Protocol):
@@ -461,6 +469,11 @@ class Pipeline:
         self._set(job, jobs.COMMITTING)
         lf = self.log_file(job, 'git')
         amend = False
+        if job.stack_commit and job.commit_sha and not await self.dirty(job):
+            # nothing new to stack (e.g. Claude changed nothing): keep the commit(s) as they are
+            log('nothing to commit on top of the fix; testing it as it is')
+            job.stack_commit = False
+            return True
         async with self.git_lock(job):
             r = await runner.git(['add', '-A'], cwd=d, log_file=lf, on_line=log)
             if not r.ok:
@@ -612,15 +625,25 @@ class Pipeline:
 
     @staticmethod
     def _errors_for_claude(failed: list[VerifyResult], limit: int = 12000) -> str:
+        """The errors for Claude's prompt. Errors that differ only in the file or test case (one validator
+        traceback per input file, say) are shown once with a count, so every distinct error fits: before,
+        36 identical tracebacks filled the budget and the two compile errors after them were cut."""
         parts = []
         for vr in failed:
             parts.append(f'{vr.name}: {vr.summary()}')
+            groups: dict[tuple, list[str]] = {}
             for i, e in enumerate(vr.errors):
                 tag = ''
                 if vr.preexisting is not None and i < len(vr.preexisting):
                     tag = '[pre-existing] ' if vr.preexisting[i] else '[NEW] '
-                e = e if len(e) <= 2000 else e[:2000] + ' …(cut)'
+                groups.setdefault((tag, _error_kind(e)), []).append(e)
+            for (tag, _), errs in groups.items():
+                e = errs[0] if len(errs[0]) <= 2000 else errs[0][:2000] + ' …(cut)'
                 parts.append(f'- {tag}{e}')
+                if len(errs) > 1:
+                    others = [x.split('\n', 1)[0][-90:] for x in errs[1:4]]
+                    parts.append(f'  (and {len(errs) - 1} more error(s) like this one, e.g. '
+                                 + '; '.join(others) + (' …' if len(errs) > 4 else '') + ')')
         text = '\n'.join(parts)
         return text if len(text) <= limit else text[:limit] + '\n…(more errors cut)'
 

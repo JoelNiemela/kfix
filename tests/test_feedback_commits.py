@@ -67,3 +67,10 @@ def test_feedback_before_any_commit_unchanged(tmp_path, monkeypatch):
     job.claude_session = 's'
     asyncio.run(pl.run_claude(job, feedback='also this'))
     assert sent == ['also this'] and not job.stack_commit
+
+
+def test_empty_stacked_commit_is_skipped(tmp_path, monkeypatch):
+    """regskylt: approving with stack_commit set but nothing changed failed at 'git commit'."""
+    pl, job, state, d, base = setup(tmp_path, monkeypatch)
+    job.stack_commit = True
+    assert asyncio.run(pl.commit(job, 'whatever')) and not job.stack_commit
