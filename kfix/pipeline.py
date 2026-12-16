@@ -164,7 +164,23 @@ class Pipeline:
         """Working-tree changes, or our own unpushed commit (re-review after failed tests)."""
         if await self.dirty(job):
             return True
+        await self._adopt_rewritten_head(job)
         return bool(job.commit_sha and not job.pushed and await self._head(job) == job.commit_sha)
+
+    async def _adopt_rewritten_head(self, job: Job) -> None:
+        """If our commit was rewritten outside kfix (e.g. its message amended by hand), HEAD is no longer
+        job.commit_sha. When HEAD still builds on the job's base, take it as the fix's commit."""
+        if not job.commit_sha or job.pushed or not job.base_sha:
+            return
+        head = await self._head(job)
+        if not head or head == job.commit_sha or head == job.base_sha:
+            return
+        r = await runner.capture(['git', 'merge-base', '--is-ancestor', job.base_sha, head], cwd=self.dir(job))
+        if r.ok:
+            self._log(job)(f'HEAD {head[:10]} replaced kfix\'s commit {job.commit_sha[:10]} (rewritten outside kfix): '
+                           'reviewing it as the fix')
+            job.commit_sha = head
+            job.stack_commit = False
 
     # ---- creating jobs ---------------------------------------------------
     async def issue_for_problem(self, problem: str) -> dict | None:

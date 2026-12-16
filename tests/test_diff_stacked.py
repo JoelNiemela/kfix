@@ -66,3 +66,18 @@ def test_placeholder_commit_line_is_no_message():
     assert from_claude('Nothing to do.\nCOMMIT: (none — no changes made)') is None
     assert from_claude('COMMIT: N/A') is None
     assert from_claude('COMMIT: Normalize line endings') == 'Normalize line endings'
+
+
+def test_rewritten_head_is_adopted_as_the_fix(tmp_path, monkeypatch):
+    """regskylt: after a hand-amended commit, r (ready) must still move the job to review."""
+    p, job, d = make(tmp_path, monkeypatch)
+    git(d, 'commit', '-q', '--amend', '-m', 'fix, reworded by hand')
+    head = git(d, 'rev-parse', 'HEAD')
+    assert asyncio.run(p.has_fix(job)) and job.commit_sha == head
+
+
+def test_head_back_at_base_is_not_a_fix(tmp_path, monkeypatch):
+    p, job, d = make(tmp_path, monkeypatch)
+    git(d, 'reset', '-q', '--hard', job.base_sha)
+    old = job.commit_sha
+    assert not asyncio.run(p.has_fix(job)) and job.commit_sha == old
