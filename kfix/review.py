@@ -57,7 +57,19 @@ Check:
      problem2html -d {render_dir}/review-html {problem_dir}
 3. Nothing unrelated or destructive: no data deleted or regenerated, no expected answers changed, no
    submission deleted or its verdict changed, no validator weakened, no unrelated edits.
+   Exception, expected and not "unrelated": the package must pass verifyproblem with zero errors before
+   it is pushed, so the fixer also repairs errors the verifier reports that were there before the fix,
+   usually in a commit of its own, e.g.:
+   - a Python 2 file renamed from .py to .py2 (Kattis runs .py as Python 3);
+   - a missing `#include <cassert>` (or another header) added;
+   - an identifier renamed that clashes with a newer standard library name (`data`, `size`, ... under
+     `using namespace std`);
+   - a call that newer compilers reject (`gets`, `__popcount` on a signed type) replaced by its
+     equivalent.
+   Judge such repairs only on whether they are needed and behaviour-preserving: same algorithm, same
+   output, same verdict directory. Do not call them unrelated to the issue.
 4. Each commit message describes what that commit changes (not more, not less, not something else).
+   A repair commit like those in 3 should say what it repairs, not repeat the issue's fix.
 
 Do not object to matters of style or taste, or to problems that were there before the fix and that the
 issue doesn't mention (list those as notes). Be brief: one line per finding, with file and line.
