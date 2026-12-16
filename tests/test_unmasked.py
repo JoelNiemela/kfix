@@ -8,7 +8,7 @@ BASE = ['ERROR Compile error for time_limit_exceeded/skyvn97_large_output.cpp (C
 def test_printerscheduling_output_limit_is_unmasked():
     now = ['ERROR time_limit_exceeded/skyvn97_large_output.cpp (C++) got OLE [output (168.0 MiB) exceeds output limit (10 MiB)]']
     assert compare_to_baseline(now, '/p', BASE, '/b') == [UNMASKED]
-    assert tag(UNMASKED).startswith('[pre-existing')
+    assert tag(UNMASKED) == '[masked: possibly pre-existing] '
 
 
 def test_same_error_is_preexisting_and_other_file_is_new():
@@ -34,3 +34,12 @@ def test_package_error_hidden_by_broken_grader_is_unmasked():
 def test_package_error_without_a_broken_gate_is_new():
     base = ['ERROR Compile error for accepted/x.cpp (C++):\n  ...']
     assert compare_to_baseline(['ERROR No secret data provided'], '/p', base, '/b') == [False]
+
+
+def test_masked_errors_listed_for_the_push_confirm():
+    from kfix.jobs import Job
+    from kfix.pipeline import Pipeline
+    vr = VerifyResult(name='vp', returncode=1, n_errors=2, errors=['ERROR a\n  detail', 'ERROR b'],
+                      preexisting=[True, UNMASKED])
+    job = Job(problem='p', tests={'vp': vr.to_dict()})
+    assert Pipeline.masked_errors(job) == ['vp: ERROR b']

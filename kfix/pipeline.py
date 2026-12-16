@@ -16,7 +16,7 @@ from typing import Protocol
 from . import chardiff, claude, commitmsg, github, jobs, lessons, review, runner
 from .config import Config
 from .jobs import Job
-from .verify import VerifyResult, compare_to_baseline, parse_output
+from .verify import UNMASKED, VerifyResult, compare_to_baseline, parse_output
 from .verify import tag as verify_tag
 
 
@@ -650,6 +650,18 @@ class Pipeline:
         return text if len(text) <= limit else text[:limit] + '\n…(more errors cut)'
 
     @staticmethod
+    def masked_errors(job: Job) -> list[str]:
+        """Test errors tagged masked: on origin another error of the same file (or a broken grader/validator)
+        stopped verifyproblem before it, so kfix can't tell whether the fix caused them."""
+        out = []
+        for name, d in (job.tests or {}).items():
+            vr = VerifyResult.from_dict(d)
+            for i, e in enumerate(vr.errors):
+                if vr.preexisting is not None and i < len(vr.preexisting) and vr.preexisting[i] == UNMASKED:
+                    out.append(f'{name}: {e.splitlines()[0]}')
+        return out
+
+    @staticmethod
     def ignorable_errors(job: Job) -> int:
         """Number of test errors if the tested commit failed ONLY on pre-existing errors, else 0.
 
@@ -681,7 +693,8 @@ class Pipeline:
         n = cls.ignorable_errors(job)
         if failed and not n:
             return ''
-        parts = [f'{n} pre-existing test error(s)'] if n else []
+        masked = len(cls.masked_errors(job)) if n else 0
+        parts = [f'{n} pre-existing test error(s)' + (f' ({masked} of them only possibly: masked)' if masked else '')] if n else []
         rv = job.review
         if rv and rv.get('sha') == job.commit_sha and review.blocking(rv):
             parts.append(f'the review\'s verdict {rv["verdict"]}' if rv.get('verdict') else 'the unfinished review')

@@ -110,7 +110,7 @@ def error_subjects(err: str) -> set[str]:
 def tag(flag) -> str:
     """The prefix for an error, from its `preexisting` flag."""
     if flag == UNMASKED:
-        return '[pre-existing, was hidden by another error] '
+        return '[masked: possibly pre-existing] '
     return '[pre-existing] ' if flag else '[NEW] '
 
 

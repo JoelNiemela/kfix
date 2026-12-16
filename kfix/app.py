@@ -764,9 +764,26 @@ class KfixApp(App):
                         severity='warning')
             return
 
-        def done(yes: bool | None) -> None:
+        masked = self.pipeline.masked_errors(job)
+
+        def push() -> None:
+            self._spawn(job, self.pipeline.push_ignoring_preexisting(job))
+
+        def confirm_masked(yes: bool | None) -> None:
             if yes:
-                self._spawn(job, self.pipeline.push_ignoring_preexisting(job))
+                push()
+
+        def done(yes: bool | None) -> None:
+            if not yes:
+                return
+            if not masked:
+                return push()
+            shown = masked[:8] + ([f'… and {len(masked) - 8} more'] if len(masked) > 8 else [])
+            self.push_screen(ConfirmModal(
+                f'{len(masked)} of these error(s) are MASKED, only POSSIBLY pre-existing: on origin/{self.cfg.branch} '
+                'another error of the same file (or a broken grader/validator) stopped verifyproblem before it got '
+                'there, so kfix cannot tell whether the fix caused them:\n\n' + '\n'.join(f'• {m}' for m in shown)
+                + '\n\nCheck them yourself. Push anyway?'), confirm_masked)
 
         self.push_screen(ConfirmModal(
             f'Push {job.problem} anyway, ignoring {ignored}? (Test errors are counted per verifier; pre-existing '
