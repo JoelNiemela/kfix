@@ -713,10 +713,16 @@ class Pipeline:
         wt = parent / job.problem
         parent.mkdir(parents=True, exist_ok=True)
         lf = self.log_file(job, f'baseline-{vr.name}')
-        async with self.git_lock(job):  # baselines of several verifiers may run at once
-            r = await runner.git(['worktree', 'add', '--detach', str(wt), f'origin/{self.cfg.branch}'], cwd=d, log_file=lf, on_line=log)
+        # An exported copy, not a `git worktree`: in a worktree .git is a file, and verifyproblem reported
+        # it as an invalid file name, an extra error in every baseline.
+        tar = parent / 'base.tar'
+        wt.mkdir()
+        r = await runner.git(['archive', '--format=tar', '-o', str(tar), f'origin/{self.cfg.branch}'], cwd=d, log_file=lf, on_line=log)
+        if r.ok:
+            r = await runner.run(['tar', '-xf', str(tar), '-C', str(wt)], log_file=lf, on_line=log)
         if not r.ok:
-            vr.note = 'baseline check failed (git worktree add)'
+            vr.note = 'baseline check failed (git archive)'
+            shutil.rmtree(parent, ignore_errors=True)
             return
         try:
             argv = self.cfg.verifiers[vr.name]
@@ -727,8 +733,6 @@ class Pipeline:
             vr.preexisting = [normalize_error(e, str(d)) in known for e in vr.errors]
             vr.note = f'baseline (origin/{self.cfg.branch}): {base.summary()}'
         finally:
-            async with self.git_lock(job):
-                await runner.git(['worktree', 'remove', '--force', str(wt)], cwd=d, log_file=lf)
             shutil.rmtree(parent, ignore_errors=True)
 
     async def push(self, job: Job) -> None:
