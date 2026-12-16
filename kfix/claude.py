@@ -107,6 +107,32 @@ AMEND: <commit message>
 '''
 
 
+def followup_rules(errors: str | None) -> str:
+    """Added to a feedback (or fresh) Claude run once the fix is committed: where the change goes, and
+    the current test errors, which a resumed session may not have seen (or only cut short)."""
+    out = ''
+    if errors:
+        out += f'''
+
+The package currently fails verifyproblem with these errors ([pre-existing] errors also occur on
+origin/main without the fix; [NEW] ones do not):
+
+{errors}
+'''
+    out += '''
+
+The fix is already committed. If you change files, finish your reply with exactly one of these lines:
+COMMIT: <commit message>
+— a separate commit on top: a single-line message describing ONLY what you change now (e.g. "Add
+  missing #include <cassert> to C++ submissions"), in this repository's style. Use this for repairs of
+  other package parts; the earlier commits and their messages stay as they are.
+AMEND: <commit message>
+— only if you corrected the most recent commit itself: your change is folded into it, and this
+  single-line message must describe that whole commit (its earlier change and yours).
+'''
+    return out
+
+
 def headless_cmd(prompt: str, render_dir: Path, resume: str | None = None, model: str | None = None) -> list[str]:
     cmd = ['claude', '-p', prompt, '--output-format', 'stream-json', '--verbose',
            '--permission-mode', 'acceptEdits', '--allowedTools', ALLOWED_TOOLS, '--add-dir', str(render_dir)]

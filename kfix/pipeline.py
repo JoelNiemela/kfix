@@ -265,6 +265,13 @@ class Pipeline:
         Claude, the TESTING failure message) its one attempt at the errors of a failed test run."""
         log = self._log(job)
         self._interrupted.discard(job.problem)
+        # A run on top of a committed (unpushed) fix: its changes go in a commit of their own unless
+        # Claude says AMEND, as for the test-fix attempt. If the tests failed, Claude gets their errors.
+        followup = not test_errors and bool(job.commit_sha) and not job.pushed
+        current_errors = None
+        if followup and job.stage == jobs.FAILED and job.failed_stage == jobs.TESTING:
+            failed = [vr for vr in (VerifyResult.from_dict(d) for d in (job.tests or {}).values()) if vr.errors]
+            current_errors = self._errors_for_claude(failed) if failed else None
         self._set(job, jobs.CLAUDE, 'queued' if not test_errors else 'queued (fixing test errors)')
         known_lessons = lessons.read(self.cfg.lessons_file)
         async with self.claude_sem:
@@ -281,12 +288,17 @@ class Pipeline:
                                                       '' if resumed else known_lessons)
                 cmd = claude.headless_cmd(prompt, render, resume=job.claude_session, model=self.cfg.claude_model)
             elif feedback and job.claude_session:
-                cmd = claude.headless_cmd(feedback, render, resume=job.claude_session, model=self.cfg.claude_model)
+                text = feedback + (claude.followup_rules(current_errors) if followup else '')
+                cmd = claude.headless_cmd(text, render, resume=job.claude_session, model=self.cfg.claude_model)
             else:
                 prompt = claude.build_prompt(job.problem, self.dir(job), job.issue, render, known_lessons)
                 if feedback:
                     prompt += f'\n\nAdditional instructions from the user:\n{feedback}\n'
+                if followup:
+                    prompt += claude.followup_rules(current_errors)
                 cmd = claude.headless_cmd(prompt, render, model=self.cfg.claude_model)
+            if followup:
+                job.stack_commit, job.commit_msg_user = True, None
             facts: dict = {}
             raw_lf = self.log_file(job, 'claude-stream')
 
@@ -333,7 +345,17 @@ class Pipeline:
             log('Claude changed the package to fix the test errors — review the change')
             await self.ready(job)
             return
-        job.claude_result = result or job.claude_result
+        if followup and not await self.dirty(job):  # changed nothing: no new commit to make
+            job.stack_commit = False
+        elif followup:
+            if amend_msg := commitmsg.from_claude(result, amend=True):
+                job.claude_result, job.stack_commit = f'COMMIT: {amend_msg}', False
+            elif commitmsg.from_claude(result):
+                job.claude_result, job.stack_commit = result, True
+            else:  # no message: never reuse the earlier commit's message for the new commit
+                job.claude_result = None
+        else:
+            job.claude_result = result or job.claude_result
         if res.returncode != 0 or facts.get('is_error'):
             return await self._fail(job, jobs.CLAUDE, f'claude exited {res.returncode}:\n{result or res.output[-2000:]}')
         if await self.has_fix(job):
