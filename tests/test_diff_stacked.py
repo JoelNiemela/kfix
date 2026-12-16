@@ -50,3 +50,19 @@ def test_single_commit_has_no_separate_part(tmp_path, monkeypatch):
     p, job, d = make(tmp_path, monkeypatch)
     info = asyncio.run(p.diff(job))
     assert 'statement.tex' in info.text and info.committed is None
+
+
+def test_stale_commit_sha_still_shows_whole_fix(tmp_path, monkeypatch):
+    """HEAD rewritten outside kfix (e.g. a message amended by hand): job.commit_sha is stale."""
+    p, job, d = make(tmp_path, monkeypatch)
+    git(d, 'commit', '-q', '--amend', '-m', 'fix, reworded by hand')
+    assert job.commit_sha != git(d, 'rev-parse', 'HEAD')
+    info = asyncio.run(p.diff(job))
+    assert 'statement.tex' in info.text and info.base == job.base_sha
+
+
+def test_placeholder_commit_line_is_no_message():
+    from kfix.commitmsg import from_claude
+    assert from_claude('Nothing to do.\nCOMMIT: (none — no changes made)') is None
+    assert from_claude('COMMIT: N/A') is None
+    assert from_claude('COMMIT: Normalize line endings') == 'Normalize line endings'

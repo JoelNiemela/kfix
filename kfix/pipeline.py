@@ -403,6 +403,10 @@ class Pipeline:
         self.hooks.attention(job, f'{job.problem}: ready for review')
         return True
 
+    async def _is_commit(self, job: Job, sha: str) -> bool:
+        r = await runner.capture(['git', 'cat-file', '-e', f'{sha}^{{commit}}'], cwd=self.dir(job))
+        return r.ok
+
     async def diff(self, job: Job) -> DiffInfo:
         async with self.git_lock(job):
             return await self._diff(job)
@@ -413,13 +417,15 @@ class Pipeline:
         files = [f for f in untracked.output.split('\0') if f]
         if files:  # make new files show up in the diff (and get committed by `git add -A`)
             await runner.capture(['git', 'add', '--intent-to-add', '--', *files], cwd=d)
-        base = 'HEAD'
-        # (with stack_commit, only the changes that become the next commit)
-        if job.commit_sha and job.base_sha and not job.stack_commit and await self._head(job) == job.commit_sha:
-            base = job.base_sha  # show the whole fix: our commit, also after it has been pushed (job done)
+        # The whole fix: everything since the job's base (all its commits, also after a push, and any
+        # uncommitted change). Not keyed on job.commit_sha, which goes stale if HEAD is rewritten outside
+        # kfix. With stack_commit, the next commit's changes (vs HEAD) are shown apart from the earlier ones.
+        base = job.base_sha if job.base_sha and await self._is_commit(job, job.base_sha) else 'HEAD'
+        if job.stack_commit:
+            base = 'HEAD'
         r = await runner.capture(['git', '--no-optional-locks', 'diff', '--no-color', '--no-ext-diff', '-U2', base], cwd=d)
         committed = None
-        if job.stack_commit and job.base_sha and base == 'HEAD' and await self._head(job) != job.base_sha:
+        if job.stack_commit and job.base_sha and await self._head(job) != job.base_sha:
             c = await runner.capture(['git', '--no-optional-locks', 'diff', '--no-color', '--no-ext-diff', '-U2',
                                       job.base_sha, 'HEAD'], cwd=d)
             committed = DiffInfo(c.output, chardiff.parse_unified(c.output), job.base_sha)

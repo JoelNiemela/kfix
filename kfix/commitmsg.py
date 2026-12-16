@@ -95,7 +95,12 @@ def from_claude(result_text: str | None, amend: bool = False) -> str | None:
     msg = found[-1].strip().strip('`').strip()
     if len(msg) >= 2 and msg[0] == msg[-1] and msg[0] in '"\'':
         msg = msg[1:-1]
+    if _PLACEHOLDER.match(msg):  # e.g. "COMMIT: (none — no changes made)": not a message
+        return None
     return msg or None
+
+
+_PLACEHOLDER = re.compile(r'^\W*(none|n/?a|nothing|no changes?|no change made|not applicable|-+|—)\b.*$|^\W*$', re.IGNORECASE)
 
 
 _VERBS = ('fix', 'add', 'remove', 'update', 'replace', 'correct', 'clarify', 'change', 'rename', 'improve', 'un-comment', 'uncomment')
