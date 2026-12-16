@@ -20,3 +20,17 @@ def test_same_error_is_preexisting_and_other_file_is_new():
 def test_unmasked_is_overridable():
     vr = VerifyResult(name='vp', returncode=1, n_errors=1, errors=['ERROR x'], preexisting=[UNMASKED])
     assert vr.only_preexisting
+
+
+def test_package_error_hidden_by_broken_grader_is_unmasked():
+    """regskylt: grader.py failed to compile on origin, which hid 'No secret data provided'."""
+    base = ['ERROR Directories are not allowed as attachments (/b/attachments/cpp is a directory)',
+            'ERROR Compile error for grader.py (Python 3 (w/PyPy3)):\n  print x']
+    now = ['ERROR Directories are not allowed as attachments (/p/attachments/cpp is a directory)',
+           'ERROR No secret data provided']
+    assert compare_to_baseline(now, '/p', base, '/b') == [True, UNMASKED]
+
+
+def test_package_error_without_a_broken_gate_is_new():
+    base = ['ERROR Compile error for accepted/x.cpp (C++):\n  ...']
+    assert compare_to_baseline(['ERROR No secret data provided'], '/p', base, '/b') == [False]

@@ -120,9 +120,18 @@ def compare_to_baseline(errors: list[str], problem_dir: str, base_errors: list[s
     caused by the fix (printerscheduling: a TLE submission reached its output limit once it compiled)."""
     known = {normalize_error(e, base_dir) for e in base_errors}
     failed_before = set().union(*(error_subjects(e) for e in base_errors)) if base_errors else set()
+    # A broken grader or validator on the baseline stops verifyproblem's later checks, so a package-wide
+    # error found only after the repair was hidden too (regskylt: grader.py failed to compile on origin;
+    # with it repaired, verifyproblem got far enough to report "No secret data provided").
+    gate_failed = any(_GATE.search(e.split('\n', 1)[0]) for e in base_errors)
     return [True if normalize_error(e, problem_dir) in known
-            else UNMASKED if error_subjects(e) & failed_before else False
+            else UNMASKED if (error_subjects(e) & failed_before
+                              or (gate_failed and not error_subjects(e)))
+            else False
             for e in errors]
+
+
+_GATE = re.compile(r'grader|validator|checker', re.IGNORECASE)
 
 
 def normalize_error(err: str, problem_dir: str) -> str:

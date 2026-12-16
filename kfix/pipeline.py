@@ -470,9 +470,10 @@ class Pipeline:
         self._set(job, jobs.COMMITTING)
         lf = self.log_file(job, 'git')
         amend = False
-        if job.stack_commit and job.commit_sha and not await self.dirty(job):
-            # nothing new to stack (e.g. Claude changed nothing): keep the commit(s) as they are
-            log('nothing to commit on top of the fix; testing it as it is')
+        if job.commit_sha and not await self.dirty(job) and not (job.commit_msg_user or '').strip():
+            # Nothing new to commit, and you didn't type a message: keep the commit(s) exactly as they are.
+            # (Amending here replaced regskylt's 'Rename Python 2 grader' message with the issue title.)
+            log('nothing to commit; testing the commit(s) as they are')
             job.stack_commit = False
             return True
         async with self.git_lock(job):

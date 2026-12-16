@@ -74,3 +74,21 @@ def test_empty_stacked_commit_is_skipped(tmp_path, monkeypatch):
     pl, job, state, d, base = setup(tmp_path, monkeypatch)
     job.stack_commit = True
     assert asyncio.run(pl.commit(job, 'whatever')) and not job.stack_commit
+
+
+def test_approving_a_clean_tree_keeps_the_commit_message(tmp_path, monkeypatch):
+    """regskylt: approving with nothing to commit amended the commit with the pre-filled issue title."""
+    import subprocess
+    pl, job, state, d, base = setup(tmp_path, monkeypatch)
+    before = subprocess.run(['git', 'log', '-1', '--format=%H %s'], cwd=d, capture_output=True, text=True).stdout
+    assert asyncio.run(pl.commit(job, 'prob: typo teh (issue title)'))
+    after = subprocess.run(['git', 'log', '-1', '--format=%H %s'], cwd=d, capture_output=True, text=True).stdout
+    assert before == after
+
+
+def test_typed_message_still_rewords_a_clean_commit(tmp_path, monkeypatch):
+    import subprocess
+    pl, job, state, d, base = setup(tmp_path, monkeypatch)
+    job.commit_msg_user = 'Reworded by me'
+    assert asyncio.run(pl.commit(job, 'Reworded by me'))
+    assert subprocess.run(['git', 'log', '-1', '--format=%s'], cwd=d, capture_output=True, text=True).stdout.strip() == 'Reworded by me'
