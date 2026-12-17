@@ -1,4 +1,4 @@
-"""Semantic review: a second model (Sonnet by default) reads the issue and the commits about to be pushed
+"""Semantic review: a second model (Opus by default) reads the issue and the commits about to be pushed
 and checks that the change makes sense — the verifiers only check that the package isn't broken."""
 
 from __future__ import annotations
