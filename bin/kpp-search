@@ -312,7 +312,7 @@ def main(argv: list[str] | None = None) -> int:
                          f'{ORG} repo) or problem ids')
     ap.add_argument('--languages', choices=('all', 'default'), default='all',
                     help='check every language a statement has (default), or only the default page')
-    ap.add_argument('--model', default='sonnet', help='Claude model (default: sonnet)')
+    ap.add_argument('--model', default='opus', help='Claude model (default: opus)')
     ap.add_argument('--batch', type=int, default=20, help='statements per Claude call (default 20)')
     ap.add_argument('-j', '--jobs', type=int, default=3, help='Claude calls at a time (default 3)')
     ap.add_argument('--limit', type=int, default=0, help='check at most this many (new) problems')
