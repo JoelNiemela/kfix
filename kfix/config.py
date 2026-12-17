@@ -23,7 +23,7 @@ class Config:
     error_log: Path = HOME / 'problems' / 'kfix-errors.log'
     claude_concurrency: int = 3
     test_concurrency: int = 2  # verifier runs at once, over all jobs (each verifier also uses -j 3)
-    claude_model: str | None = None
+    claude_model: str | None = 'opus'
     focus_context: int = 60
     # name -> argv; "{dir}" is replaced by the problem directory
     verifiers: dict[str, list[str]] = field(
@@ -38,7 +38,7 @@ class Config:
     lessons_file: Path = DATA_DIR / 'lessons.md'  # shared memory of Claude runs (kfix/lessons.py)
     auto_test_fix: bool = True  # when tests fail, give headless Claude one attempt to fix the errors
     review: bool = True  # semantic review of the commits by a second model, part of the test gate
-    review_model: str | None = 'sonnet'
+    review_model: str | None = 'opus'
     review_concurrency: int = 3
 
     @property

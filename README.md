@@ -91,7 +91,7 @@ amends the fix's commit. Either way `y` tests again. A second test failure is fi
 The attempt resets on discard (`x`). Turn it off with `auto_test_fix = false`.
 
 **Semantic review.** The verifiers only show that the package isn't broken. Alongside them, a second
-model (`review_model`, default Sonnet) reads the issue and the commits to be pushed (`git log -p`), and
+model (`review_model`, default Opus) reads the issue and the commits to be pushed (`git log -p`), and
 checks that every point of the issue is done, that the change is correct (e.g. a bound against the input
 validator, the same fix in every language, LaTeX that renders), that nothing unrelated or destructive
 changed, and that each commit message describes its commit. It answers `OK`, `PROBLEM`, `INCOMPLETE` or
@@ -129,7 +129,7 @@ Red row + Error tab + terminal bell + `notify-send`, and a line in `~/problems/k
   ```toml
   claude_concurrency = 3
   test_concurrency = 2   # verifier runs at once, over all jobs
-  claude_model = "opus"
+  claude_model = "opus"   # the default; review_model is Opus too
   problems_dir = "~/problems/.kfix-problems"   # where kfix clones problems (the default)
   focus_context = 80
   ```
